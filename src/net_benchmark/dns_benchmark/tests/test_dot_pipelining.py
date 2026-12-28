@@ -5,6 +5,9 @@ it has to outlive a single asyncio.run() so engine reuse across loops can be
 tested, and a client-side stall must not also stall the server and hide a
 hang. Every name gets its own address and TTL, so an answer that reaches the
 wrong query is detected rather than looking like a success.
+
+The same server also speaks minimal DNS-over-HTTPS, for the tests on reusing
+one engine across event loops.
 """
 
 import asyncio
@@ -170,6 +173,33 @@ class DotServer:
         return self.open_connections == 0
 
 
+class DohServer(DotServer):
+    """Just enough HTTP/1.1 with keep-alive to answer DoH POST requests."""
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.connections += 1
+        self.open_connections += 1
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).lower()
+                length = int(head.split(b"content-length:")[1].split(b"\r\n")[0])
+                query = dns.message.from_wire(await reader.readexactly(length))
+                await asyncio.sleep(0.01)
+                body = make_response(query)
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"content-type: application/dns-message\r\n"
+                    b"content-length: %d\r\n\r\n" % len(body) + body
+                )
+        except (asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            self.open_connections -= 1
+            writer.close()
+
+
 @pytest.fixture(scope="module")
 def certificate(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Path]:
     key = ec.generate_private_key(ec.SECP256R1())
@@ -236,6 +266,18 @@ def server(
     dot_server.start()
     yield dot_server
     dot_server.stop()
+
+
+@pytest.fixture
+def doh_server(
+    certificate: Tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[DohServer]:
+    certfile, keyfile = certificate
+    monkeypatch.setenv("SSL_CERT_FILE", str(certfile))
+    http_server = DohServer(certfile, keyfile)
+    http_server.start()
+    yield http_server
+    http_server.stop()
 
 
 def make_engine(port: int, **kwargs: Any) -> DNSQueryEngine:
@@ -597,3 +639,48 @@ def test_close_from_another_loop_after_an_unclean_one(server: DotServer) -> None
 
     states: Dict[str, int] = {"failed": len(failed(run(benchmark(engine, NAMES))))}
     assert states == {"failed": 0}
+
+
+async def doh_benchmark(
+    engine: DNSQueryEngine, server: DohServer, domains: List[str]
+) -> List[DNSQueryResult]:
+    return await engine.run_benchmark(
+        resolvers=[{"ip": "127.0.0.1", "name": "local"}],
+        domains=domains,
+        protocol=QueryProtocol.DOH,
+        doh_urls={"127.0.0.1": f"https://127.0.0.1:{server.port}/dns-query"},
+    )
+
+
+def test_doh_works_in_several_asyncio_runs(doh_server: DohServer) -> None:
+    """Retries are off: they would hide the queries lost to the old loop."""
+    engine = make_engine(doh_server.port, max_concurrent_queries=5)
+
+    for _check in range(3):
+        before = doh_server.connections
+        results = run(doh_benchmark(engine, doh_server, NAMES[:20]))
+        assert failed(results) == []
+        assert wrong(results) == []
+        # Only this run's connections may be open, none from earlier loops.
+        opened = doh_server.connections - before
+        deadline = time.monotonic() + 3.0
+        while doh_server.open_connections > opened and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert doh_server.open_connections <= opened
+
+    asyncio.run(engine.close())
+    assert doh_server.wait_all_closed()
+
+
+def test_doh_connection_is_still_reused_within_one_run(doh_server: DohServer) -> None:
+    engine = make_engine(doh_server.port, max_concurrent_queries=1)
+
+    async def scenario() -> List[DNSQueryResult]:
+        first = await doh_benchmark(engine, doh_server, NAMES[:5])
+        second = await doh_benchmark(engine, doh_server, NAMES[:5])
+        await engine.close()
+        return first + second
+
+    assert failed(run(scenario())) == []
+    assert doh_server.connections == 1
+    assert doh_server.wait_all_closed()
