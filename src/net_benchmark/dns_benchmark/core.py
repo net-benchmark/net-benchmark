@@ -3,6 +3,8 @@
 import asyncio
 import ipaddress
 import json
+import random
+import socket
 import ssl
 import struct
 import time
@@ -11,7 +13,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import click
 import dns.asyncresolver
@@ -72,6 +74,202 @@ class DNSQueryResult:
         return d
 
 
+# --- 0.6.3: seconds a DoT server gets to answer our TLS close_notify before the
+# socket is closed anyway. asyncio's default is 30 s, which would stall close().
+DOT_CLOSE_TIMEOUT = 1.0
+
+
+class _DoTConnection:
+    """--- 0.6.3: one pipelined DNS-over-TLS connection.
+
+    Queries are written as they come. A single reader task owns the read side
+    and hands each response to the query it belongs to, matched on message ID
+    and question, so a server may answer in any order (RFC 7766 section 7,
+    RFC 7858 section 3.3).
+
+    The reader task also owns closing: whichever way it ends, every query
+    still waiting is failed and the socket is closed. Nothing else may close
+    the writer.
+    """
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        on_closed: Callable[["_DoTConnection"], None],
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._on_closed = on_closed
+        self._loop = asyncio.get_running_loop()
+        # An entry leaves this dict only when its response arrives. A query
+        # that timed out therefore keeps its ID reserved, and its late answer
+        # cannot be taken for the answer to a newer query.
+        self._pending: Dict[
+            int, Tuple[dns.message.Message, "asyncio.Future[Tuple[bytes, float]]"]
+        ] = {}
+        self._waiting = 0
+        self._next_id = random.randrange(0x10000)
+        self._last_received = self._loop.time()
+        self._retired = False  # takes no new queries, may still finish old ones
+        self._closing = False
+        self._task = self._loop.create_task(self._read_responses())
+        self._task.add_done_callback(self._finalise)
+
+    @property
+    def usable(self) -> bool:
+        return not (self._retired or self._closing or self._writer.is_closing())
+
+    async def query(
+        self, request: dns.message.Message, timeout: float
+    ) -> Tuple[bytes, float]:
+        """Send `request` and return its raw response and arrival time.
+
+        `timeout` covers sending as well as waiting, so a server that stops
+        reading cannot block the caller. It fails this query only.
+        """
+        request.id = self._reserve_id()
+        wire = request.to_wire()
+        future: "asyncio.Future[Tuple[bytes, float]]" = self._loop.create_future()
+        self._pending[request.id] = (request, future)
+        self._waiting += 1
+        sent_at = self._loop.time()
+        try:
+            async with asyncio.timeout(timeout):
+                # 2-byte length prefix required by RFC 7858. One write() call
+                # per message, so parallel queries cannot interleave.
+                self._writer.write(struct.pack("!H", len(wire)) + wire)
+                await self._writer.drain()
+                return await future
+        except asyncio.TimeoutError:
+            # Other answers arriving since then mean the server skipped this
+            # one query. Total silence means the path may be gone without an
+            # error, and every later query on it would time out as well.
+            if self._last_received <= sent_at:
+                self._retired = True
+            raise
+        finally:
+            future.cancel()  # no-op when the response arrived
+            self._waiting -= 1
+            self._close_if_drained()
+
+    def _reserve_id(self) -> int:
+        for _ in range(0x10000):
+            candidate = self._next_id
+            self._next_id = (candidate + 1) % 0x10000
+            if candidate not in self._pending:
+                return candidate
+        self._retired = True
+        self._close_if_drained()
+        raise ConnectionError("DoT connection has no free message ID")
+
+    async def _read_responses(self) -> None:
+        failure: Exception = ConnectionError("DoT connection closed")
+        try:
+            while True:
+                (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+                raw = await self._reader.readexactly(length)
+                self._last_received = self._loop.time()
+                self._deliver(raw, time.time())
+        except asyncio.IncompleteReadError:
+            failure = ConnectionError("DoT connection closed by server")
+        except OSError as e:  # includes ssl.SSLError
+            failure = e
+        except asyncio.CancelledError:
+            pass  # how _start_closing() and asyncio.run() end this task
+
+        # Not in a `finally`: a coroutine collected after its loop was closed
+        # must not await again. _finalise() covers any other way out.
+        self._closing = True
+        self._fail_pending(failure)
+        self._writer.close()
+        try:
+            await self._writer.wait_closed()
+        except OSError:
+            pass  # the peer was already gone
+
+    def _deliver(self, raw: bytes, received_at: float) -> None:
+        if len(raw) < 2:
+            return
+        (message_id,) = struct.unpack_from("!H", raw)
+        entry = self._pending.get(message_id)
+        if entry is None:
+            return
+        request, future = entry
+        try:
+            head = dns.message.from_wire(raw, question_only=True)
+        except Exception as e:  # noqa: BLE001 -- dnspython raises many types
+            del self._pending[message_id]
+            if not future.done():
+                future.set_exception(e)
+            return
+        if not request.is_response(head):
+            return  # right ID, other question: not the answer to this query
+        del self._pending[message_id]
+        if not future.done():
+            future.set_result((raw, received_at))
+
+    def _fail_pending(self, failure: Exception) -> None:
+        for _request, future in self._pending.values():
+            if not future.done():
+                future.set_exception(failure)
+                # Marks it retrieved: a query cancelled in this same loop
+                # iteration never awaits it, and asyncio would log that.
+                future.exception()
+        self._pending.clear()
+
+    def _close_if_drained(self) -> None:
+        if self._retired and self._waiting == 0:
+            self._start_closing()
+
+    def _start_closing(self) -> None:
+        if not self._closing:
+            self._closing = True
+            self._task.cancel()
+
+    def _finalise(self, _task: "asyncio.Task[None]") -> None:
+        # A done callback rather than part of the task, because a task
+        # cancelled before its first step never runs any of its body.
+        self._closing = True
+        self._fail_pending(ConnectionError("DoT connection closed"))
+        self._writer.transport.abort()  # no-op after a clean close
+        self._on_closed(self)
+
+    async def aclose(self) -> None:
+        """Close the connection and wait until its reader task has ended."""
+        if self._loop is not asyncio.get_running_loop():
+            self.abandon()
+            return
+        self._start_closing()
+        await asyncio.wait({self._task})
+
+    def abandon(self) -> None:
+        """Close from outside the event loop that owns this connection.
+
+        That loop is normally closed, so neither the transport nor the task
+        can be used. Shutting the socket down ends the connection for the
+        server, and an owner loop that does run again sees it as EOF.
+        """
+        self._retired = True
+        sock = self._writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed
+        self._on_closed(self)
+
+
+@dataclass
+class _DoTSlot:
+    """--- 0.6.3: the shared connection to one resolver and the lock to open it."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    connection: Optional[_DoTConnection] = None
+    failed_attempts: int = 0
+    last_error: Optional[Exception] = None
+
+
 class DNSQueryEngine:
     """Async DNS query engine with rate limiting and retry logic."""
 
@@ -92,6 +290,7 @@ class DNSQueryEngine:
         # lazy-init async primitives to avoid creating them outside an event loop
         self.semaphore: Optional[asyncio.Semaphore] = None
         self._lock: Optional[asyncio.Lock] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self.progress_callback: Optional[Callable[[int, int], None]] = None
         self.query_counter = 0
         self.total_queries = 0
@@ -107,15 +306,17 @@ class DNSQueryEngine:
         self.enable_dnssec = enable_dnssec
         self.enforce_dnssec = enforce_dnssec
 
-        # Shared DoH clients and DoT connections, one per resolver IP.
+        # Shared DoH clients (per resolver IP) and DoT connections (per
+        # resolver IP and port).
         # Reusing these avoids repeated TLS handshakes — biggest latency win
         # for encrypted protocols. Cleaned up via engine.close().
         # NOT thread-safe — safe only because asyncio is single-threaded.
         # Do not access from threads without adding locks.
         self._doh_clients: Dict[str, httpx.AsyncClient] = {}
-        self._dot_connections: Dict[
-            str, Tuple[asyncio.StreamReader, asyncio.StreamWriter]
-        ] = {}
+        self._dot_slots: Dict[Tuple[str, int], _DoTSlot] = {}
+        # Every DoT connection not yet closed, including replaced ones that
+        # are no longer in a slot, so close() reaches all of them.
+        self._dot_open: Set[_DoTConnection] = set()
 
     def set_progress_callback(self, callback: Callable[[int, int], None]) -> None:
         """Set callback for progress updates with completed/total counts."""
@@ -133,7 +334,22 @@ class DNSQueryEngine:
             raise ValueError(f"Resolver missing 'name' key: {resolver}")
 
     async def _ensure_async_primitives(self) -> None:
-        """Create asyncio primitives when running inside an event loop."""
+        """Create asyncio primitives when running inside an event loop.
+
+        --- 0.6.3: they are recreated when the running loop has changed.
+        `dns monitoring` uses one engine across several asyncio.run() calls,
+        and a semaphore, lock or connection from an earlier loop raises
+        "bound to a different event loop" on first contention.
+        """
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._loop is not None:
+                self.semaphore = None
+                self._lock = None
+                self._dot_slots.clear()
+                for connection in list(self._dot_open):
+                    connection.abandon()
+            self._loop = loop
         if self.semaphore is None:
             self.semaphore = asyncio.Semaphore(self.max_concurrent_queries)
         if self._lock is None:
@@ -192,31 +408,49 @@ class DNSQueryEngine:
         self,
         resolver_ip: str,
         port: int = 853,
-    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        """Return a cached DoT connection for this resolver, creating if needed.
+    ) -> Tuple[_DoTConnection, float]:
+        """Return the shared DoT connection to this resolver, opening it if needed.
 
-        If the cached connection is dead (writer closing), it is evicted and
-        a fresh connection is opened. This avoids repeated TLS handshakes
-        across queries to the same resolver.
+        --- 0.6.3: also returns the time from which latency counts. The query
+        that opens the connection includes the handshake. Queries that waited
+        for it start when they get the connection, because that wait is
+        contention inside this tool and not resolver latency.
+
+        A failed attempt is shared by the queries that were waiting for it.
+        Otherwise each would repeat it in turn under the lock, and N queries
+        to a dead resolver would take N times the timeout.
         """
-        existing = self._dot_connections.get(resolver_ip)
-        if existing:
-            reader, writer = existing
-            if not writer.is_closing():
-                return reader, writer
-            # Dead connection — evict and fall through to reconnect
-            del self._dot_connections[resolver_ip]
+        slot = self._dot_slots.setdefault((resolver_ip, port), _DoTSlot())
+        failed_before = slot.failed_attempts
+        async with slot.lock:
+            if slot.connection is not None and slot.connection.usable:
+                return slot.connection, time.time()
+            if slot.last_error is not None and slot.failed_attempts != failed_before:
+                raise slot.last_error.with_traceback(None)
 
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.verify_mode = ssl.CERT_REQUIRED
-        ssl_ctx.check_hostname = True
-
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(resolver_ip, port, ssl=ssl_ctx),
-            timeout=self.timeout,
-        )
-        self._dot_connections[resolver_ip] = (reader, writer)
-        return reader, writer
+            opening_since = time.time()
+            slot.connection = None
+            try:
+                ssl_ctx = ssl.create_default_context()
+                ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+                ssl_ctx.check_hostname = True
+                # asyncio.timeout() and not wait_for(): on Python 3.11 wait_for()
+                # can lose a connection that opens just as it is cancelled.
+                async with asyncio.timeout(self.timeout):
+                    reader, writer = await asyncio.open_connection(
+                        resolver_ip,
+                        port,
+                        ssl=ssl_ctx,
+                        ssl_shutdown_timeout=DOT_CLOSE_TIMEOUT,
+                    )
+            except Exception as e:
+                slot.failed_attempts += 1
+                slot.last_error = e
+                raise
+            slot.last_error = None
+            slot.connection = _DoTConnection(reader, writer, self._dot_open.discard)
+            self._dot_open.add(slot.connection)
+            return slot.connection, opening_since
 
     async def close(self) -> None:
         """Close all shared DoH clients and DoT connections.
@@ -224,17 +458,16 @@ class DNSQueryEngine:
         Must be awaited after run_benchmark completes — especially important
         in FastAPI where connections are reused across requests.
         """
+        # DoT first: closing it cannot raise, while a DoH client left over
+        # from a closed event loop can.
+        self._dot_slots.clear()
+        await asyncio.gather(
+            *(connection.aclose() for connection in list(self._dot_open))
+        )
+
         for client in self._doh_clients.values():
             await client.aclose()
         self._doh_clients.clear()
-
-        for _reader, writer in self._dot_connections.values():
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        self._dot_connections.clear()
 
     async def query_single(
         self,
@@ -666,9 +899,9 @@ class DNSQueryEngine:
     ) -> DNSQueryResult:
         """Execute a single DNS-over-TLS query.
 
-        Reuses a pooled TLS connection per resolver to avoid handshake overhead
-        on every query. Connection is evicted from the pool on any error so the
-        next query gets a fresh connection.
+        All queries to a resolver share one TLS connection and are pipelined on
+        it, so the handshake is paid once. A connection that fails is replaced
+        by the next query that needs one.
         """
         await self._ensure_async_primitives()
         assert self.semaphore is not None
@@ -685,27 +918,11 @@ class DNSQueryEngine:
                     request = dns.message.make_query(qname, rdtype)
                     if self.enable_dnssec:
                         request.use_edns(ednsflags=dns.flags.DO)
-                    wire = request.to_wire()
-                    # 2-byte length prefix required by RFC 7858
-                    prefixed = struct.pack("!H", len(wire)) + wire
 
-                    # Reuse pooled connection — no TLS handshake if already open
-                    reader, writer = await self._get_dot_connection(resolver_ip, port)
-
-                    writer.write(prefixed)
-                    await writer.drain()
-
-                    # Read 2-byte length prefix then full message
-                    raw_len = await asyncio.wait_for(
-                        reader.readexactly(2), timeout=self.timeout
+                    connection, start_time = await self._get_dot_connection(
+                        resolver_ip, port
                     )
-                    msg_len = struct.unpack("!H", raw_len)[0]
-                    raw_msg = await asyncio.wait_for(
-                        reader.readexactly(msg_len), timeout=self.timeout
-                    )
-                    # Do NOT close writer — connection is pooled and reused
-
-                    end_time = time.time()
+                    raw_msg, end_time = await connection.query(request, self.timeout)
                     latency_ms = (end_time - start_time) * 1000
 
                     dns_response = dns.message.from_wire(raw_msg)
@@ -740,8 +957,6 @@ class DNSQueryEngine:
                     return result
 
             except asyncio.TimeoutError:
-                # Evict connection — may be in a bad state after timeout
-                self._dot_connections.pop(resolver_ip, None)
                 if attempt == self.max_retries:
                     end_time = time.time()
                     async with self._lock:  # type: ignore[union-attr]
@@ -770,8 +985,7 @@ class DNSQueryEngine:
                 )
 
             except ssl.SSLError as e:
-                # SSL errors are not retryable — evict and return immediately
-                self._dot_connections.pop(resolver_ip, None)
+                # SSL errors are not retryable — return immediately
                 end_time = time.time()
                 async with self._lock:  # type: ignore[union-attr]
                     self.failed_resolvers[resolver_ip] += 1
@@ -796,8 +1010,6 @@ class DNSQueryEngine:
                 return result
 
             except Exception as e:
-                # Evict connection on any unknown error before retrying
-                self._dot_connections.pop(resolver_ip, None)
                 if attempt == self.max_retries:
                     end_time = time.time()
                     async with self._lock:  # type: ignore[union-attr]

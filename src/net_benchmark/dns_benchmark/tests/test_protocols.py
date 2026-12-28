@@ -229,40 +229,31 @@ async def test_query_single_doh_timeout(engine: DNSQueryEngine) -> None:
 async def test_query_single_dot_success(engine: DNSQueryEngine) -> None:
     import struct
 
-    wire = _make_dns_wire_response("google.com", ad=False)
-    # reader returns 2-byte length then message
-    length_bytes = struct.pack("!H", len(wire))
+    reader = asyncio.StreamReader()
 
-    mock_reader = AsyncMock()
-    mock_reader.readexactly = AsyncMock(side_effect=[length_bytes, wire])
+    def answer(data: bytes) -> None:
+        # The engine matches responses on message ID, so echo the query's.
+        wire = data[2:4] + _make_dns_wire_response("google.com", ad=False)[2:]
+        reader.feed_data(struct.pack("!H", len(wire)) + wire)
 
     mock_writer = MagicMock()
-    mock_writer.write = MagicMock()
+    mock_writer.write = MagicMock(side_effect=answer)
+    mock_writer.is_closing = MagicMock(return_value=False)
     mock_writer.drain = AsyncMock()
-    mock_writer.close = MagicMock()
     mock_writer.wait_closed = AsyncMock()
-    mock_writer.get_extra_info = MagicMock(return_value=None)
 
-    with (
-        patch(
-            "net_benchmark.dns_benchmark.core.asyncio.open_connection",
-            new=AsyncMock(return_value=(mock_reader, mock_writer)),
-        ),
-        patch(
-            "net_benchmark.dns_benchmark.core.asyncio.wait_for",
-            side_effect=[
-                (mock_reader, mock_writer),
-                length_bytes,  # readexactly(2)
-                wire,  # readexactly(msg_len)
-            ],
-        ),
+    with patch(
+        "net_benchmark.dns_benchmark.core.asyncio.open_connection",
+        new=AsyncMock(return_value=(reader, mock_writer)),
     ):
         result = await engine.query_single_dot(
             resolver_ip="1.1.1.1",
             resolver_name="Cloudflare",
             domain="google.com",
         )
+        await engine.close()
 
+    mock_writer.close.assert_called_once()
     assert result.status == QueryStatus.SUCCESS
     assert result.protocol == QueryProtocol.DOT
     assert result.answers == ["1.2.3.4"]
