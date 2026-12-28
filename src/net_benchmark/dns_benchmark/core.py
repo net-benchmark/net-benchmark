@@ -1,6 +1,8 @@
 """Core DNS benchmarking functionality."""
 
 import asyncio
+import errno
+import gc
 import ipaddress
 import json
 import random
@@ -26,6 +28,20 @@ import httpx
 import idna
 
 from net_benchmark.utils.messages import error, warning
+
+
+def _is_existing_file(value: str) -> bool:
+    """Whether `value`, a file path or an inline list, names a file.
+
+    --- 0.6.3: a long inline list exceeds the file name limit, and pathlib
+    raises for that instead of returning False.
+    """
+    try:
+        return Path(value).is_file()
+    except OSError as e:
+        if e.errno == errno.ENAMETOOLONG:
+            return False
+        raise
 
 
 class QueryStatus(Enum):
@@ -339,7 +355,8 @@ class DNSQueryEngine:
         --- 0.6.3: they are recreated when the running loop has changed.
         `dns monitoring` uses one engine across several asyncio.run() calls,
         and a semaphore, lock or connection from an earlier loop raises
-        "bound to a different event loop" on first contention.
+        "bound to a different event loop" on first contention. DoH clients
+        fail the same way with "Event loop is closed".
         """
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
@@ -349,6 +366,12 @@ class DNSQueryEngine:
                 self._dot_slots.clear()
                 for connection in list(self._dot_open):
                     connection.abandon()
+                if self._doh_clients:
+                    self._doh_clients.clear()
+                    # httpx cannot close a client whose loop is gone, and its
+                    # sockets sit in reference cycles. Collecting them now
+                    # closes them; otherwise they pile up run after run.
+                    gc.collect()
             self._loop = loop
         if self.semaphore is None:
             self.semaphore = asyncio.Semaphore(self.max_concurrent_queries)
@@ -458,8 +481,9 @@ class DNSQueryEngine:
         Must be awaited after run_benchmark completes — especially important
         in FastAPI where connections are reused across requests.
         """
-        # DoT first: closing it cannot raise, while a DoH client left over
-        # from a closed event loop can.
+        # Drops whatever belongs to an earlier event loop, which could not be
+        # closed from this one.
+        await self._ensure_async_primitives()
         self._dot_slots.clear()
         await asyncio.gather(
             *(connection.aclose() for connection in list(self._dot_open))
@@ -1701,9 +1725,8 @@ class ResolverManager:
         input_value = input_value.strip()
 
         # Check if it's a file path that exists
-        path = Path(input_value)
-        if path.exists() and path.is_file():
-            return ResolverManager.load_resolvers_from_file(str(path))
+        if _is_existing_file(input_value):
+            return ResolverManager.load_resolvers_from_file(input_value)
 
         # Check if it contains comma (likely inline list)
         if "," in input_value:
@@ -2308,9 +2331,8 @@ class DomainManager:
         input_value = input_value.strip()
 
         # Check if it's a file path that exists
-        path = Path(input_value)
-        if path.exists() and path.is_file():
-            return DomainManager.load_domains_from_file(str(path))
+        if _is_existing_file(input_value):
+            return DomainManager.load_domains_from_file(input_value)
 
         # Check if it contains comma (likely inline list)
         if "," in input_value:
