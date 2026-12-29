@@ -116,6 +116,9 @@ jobs:
           tags: |
             ${{ env.DOCKERHUB_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-amd64
             ${{ env.GHCR_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-amd64
+          # --- 0.6.3: SBOM in test runs only, to check that it survives the
+          # manifest assembly. Provenance is already on by default.
+          sbom: ${{ github.event_name == 'workflow_dispatch' }}
 
   build-arm64:
     needs: wait-for-pypi
@@ -125,6 +128,12 @@ jobs:
       packages: write
     continue-on-error: true  # a wheel gap or emulation flake on this arch
                               # must never block amd64 from shipping
+    # --- 0.6.3: continue-on-error makes needs.build-arm64.result read
+    # 'success' even when the build failed, so each variant reports its own
+    # push here instead. Empty means "not pushed".
+    outputs:
+      final-lean: ${{ steps.pushed.outputs.final-lean }}
+      final-pdf: ${{ steps.pushed.outputs.final-pdf }}
     strategy:
       fail-fast: false  # a failure in one target (e.g. -pdf) must not cancel the other before it finishes
       matrix:
@@ -168,15 +177,25 @@ jobs:
           tags: |
             ${{ env.DOCKERHUB_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-arm64
             ${{ env.GHCR_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-arm64
+          # --- 0.6.3: SBOM in test runs only, to check that it survives the
+          # manifest assembly. Provenance is already on by default.
+          sbom: ${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Record that this variant was pushed
+        id: pushed
+        run: echo "${{ matrix.target }}=true" >> "$GITHUB_OUTPUT"
 
   publish-manifest:
     needs: [wait-for-pypi, build-amd64, build-arm64]
-    if: always() && needs.build-amd64.result == 'success'
+    # --- 0.6.3: skipped on a build-only manual run, where nothing was pushed
+    if: always() && needs.build-amd64.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.push)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write  # --- 0.6.3: keyless cosign signing (GitHub OIDC)
     strategy:
+      fail-fast: false  # --- 0.6.3: one failed leg must not cancel another between publishing and signing
       matrix:
         registry_image: ["joeovo/net-benchmark", "ghcr.io/net-benchmark/net-benchmark"]
         variant: [{ suffix: "", target: "final-lean" }, { suffix: "-pdf", target: "final-pdf" }]
@@ -216,24 +235,77 @@ jobs:
           exit-on: vulnerability
 
       - name: Assemble manifest (amd64 + arm64 if it landed, amd64 alone otherwise)
-        if: github.event_name != 'workflow_dispatch'  # never touch :latest or the version tag from a test run
+        id: assemble
         env:
           V: ${{ needs.wait-for-pypi.outputs.version }}
           SUFFIX: ${{ matrix.variant.suffix }}
           IMG: ${{ matrix.registry_image }}
-          ARM_OK: ${{ needs.build-arm64.result == 'success' }}
+          ARM_OK: ${{ needs.build-arm64.outputs[matrix.variant.target] == 'true' }}
+          TEST_SUFFIX: ${{ inputs.tag_suffix }}
         run: |
-          SOURCES="${IMG}:${V}${SUFFIX}-amd64"
-          if [ "$ARM_OK" = "true" ]; then
-            SOURCES="$SOURCES ${IMG}:${V}${SUFFIX}-arm64"
+          # --- 0.6.3: only a tag push may write the version tag, :latest or
+          # the commit tag. A manual run writes one throwaway tag. The suffix
+          # must start with "test": "pdf" would give the real <version>-pdf tag.
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            BASE="${IMG}:${V}${SUFFIX}"
+            TAGS=(--tag "$BASE" --tag "${IMG}:latest${SUFFIX}" --tag "${IMG}:${GITHUB_SHA::12}${SUFFIX}")
+          elif [[ "$TEST_SUFFIX" == test* ]]; then
+            BASE="${IMG}:${V}${SUFFIX}-${TEST_SUFFIX}"
+            TAGS=(--tag "$BASE")
           else
-            echo "::warning::arm64 build did not succeed — publishing amd64-only manifest for ${IMG}:${V}${SUFFIX}"
+            echo "::error::tag_suffix must start with 'test', got '${TEST_SUFFIX}'"
+            exit 1
           fi
-          docker buildx imagetools create \
-            --tag "${IMG}:${V}${SUFFIX}" \
-            --tag "${IMG}:latest${SUFFIX}" \
-            --tag "${IMG}:${GITHUB_SHA::12}${SUFFIX}" \
-            $SOURCES
+
+          SOURCES=("${BASE}-amd64")
+          if [ "$ARM_OK" = "true" ]; then
+            SOURCES+=("${BASE}-arm64")
+          else
+            echo "::warning::arm64 build did not succeed — publishing amd64-only manifest for ${BASE}"
+          fi
+
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/manifest.json" "${TAGS[@]}" "${SOURCES[@]}"
+
+          # --- 0.6.3: digest of the manifest just pushed, as reported by
+          # buildx. Never looked up from a tag, which can move.
+          DIGEST=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/manifest.json")
+          echo "Assembled ${BASE} as ${DIGEST}"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # --- 0.6.3: test runs only. Shows whether SBOM and provenance are still
+      # attached after assembly. Prints, never gates.
+      - name: Report attestations in the assembled manifest
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          REF: ${{ matrix.registry_image }}@${{ steps.assemble.outputs.digest }}
+        run: |
+          for kind in Provenance SBOM; do
+            echo "${kind}: $(docker buildx imagetools inspect "$REF" --format "{{json .${kind}}}" | jq -c 'if type == "object" then keys else "none" end')"
+          done
+
+      # --- 0.6.3: keyless signature over the manifest digest users pull, in
+      # each registry. No key exists: the identity is this workflow file at
+      # the ref that ran it.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the manifest digest
+        env:
+          REF: ${{ matrix.registry_image }}@${{ steps.assemble.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      # Same exact identity and issuer a user checks. On a release GITHUB_REF
+      # is refs/tags/vX.Y.Z; a manual run signs as its branch, so a test
+      # signature can never pass as a release one.
+      - name: Verify the signature
+        env:
+          REF: ${{ matrix.registry_image }}@${{ steps.assemble.outputs.digest }}
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/net-benchmark/net-benchmark/.github/workflows/docker.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$REF"
 
       # Per-arch tags (-amd64/-arm64) exist only so this job can assemble
       # them into the manifest above — the manifest references the images
@@ -270,10 +342,13 @@ jobs:
           V: ${{ needs.wait-for-pypi.outputs.version }}
           SUFFIX: ${{ matrix.variant.suffix }}
         run: |
+          # --- 0.6.3: this deletes a whole package version (a digest), not a
+          # tag. An amd64-only manifest IS the -amd64 digest, so match only
+          # versions carrying no other tag, or the release itself is deleted.
           for arch in amd64 arm64; do
             TAG="${V}${SUFFIX}-${arch}"
             VERSION_ID=$(gh api "/orgs/net-benchmark/packages/container/net-benchmark/versions" --paginate \
-              --jq ".[] | select(.metadata.container.tags[]? == \"${TAG}\") | .id" | head -1)
+              --jq ".[] | select(.metadata.container.tags == [\"${TAG}\"]) | .id" | head -1)
             if [ -n "$VERSION_ID" ]; then
               gh api --method DELETE "/orgs/net-benchmark/packages/container/net-benchmark/versions/${VERSION_ID}"
             fi
