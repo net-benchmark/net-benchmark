@@ -1085,6 +1085,22 @@ class TestLoadTest:
         assert result.exit_code == 2
         assert "Target file not found" in result.output
 
+    # --- 0.6.3: --threshold is there because an empty run passed it.
+    @pytest.mark.parametrize("targets", [",", " , ", " ", "targets.txt"])
+    def test_empty_target_list_exits_2_before_the_run(
+        self, runner, mock_load_test_components, tmp_path, monkeypatch, targets
+    ):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "targets.txt").write_text("# staging\n\n   \n", encoding="utf-8")
+        result = runner.invoke(
+            http,
+            ["load-test", "--targets", targets, "--threshold", "success_rate>=99"],
+        )
+        assert result.exit_code == 2
+        assert "No targets found" in result.output
+        mock_load_test_components.assert_not_called()
+        assert [p.name for p in tmp_path.iterdir()] == ["targets.txt"]
+
     @pytest.mark.parametrize(
         "args, message",
         [

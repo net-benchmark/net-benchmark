@@ -1742,7 +1742,13 @@ def load_test(
     target_list = [
         t if t.startswith(("http://", "https://")) else "https://" + t
         for t in (t.strip() for t in target_list)
+        if t
     ]
+    # --- 0.6.3: "," and a file holding only comments parse to an empty list
+    # without an error. A run over no targets ends at once and passes every
+    # threshold, so it is refused here.
+    if not target_list:
+        raise click.UsageError("No targets found in --targets.")
 
     # 0.5.2 — parse these BEFORE running anything. A malformed --threshold or
     # --expected-status should fail immediately, not after a 60-second run.
