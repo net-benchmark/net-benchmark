@@ -1,0 +1,141 @@
+"""Output of the DNS commands for a resolver with no successful query.
+
+BenchmarkAnalyzer reports NaN latency for such a resolver. These tests stub only
+the network call and run the real analyzer, so the commands receive a real NaN.
+"""
+
+import re
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from click.testing import CliRunner
+
+from net_benchmark.cli import cli
+from net_benchmark.dns_benchmark.core import DNSQueryResult, QueryStatus
+from net_benchmark.utils.helpers import format_latency
+
+CLI = "net_benchmark.dns_benchmark.cli"
+DEAD = "192.0.2.1"
+DEAD_2 = "192.0.2.2"
+LIVE = "192.0.2.3"
+
+
+def query(ip, latency_ms, status):
+    return DNSQueryResult(
+        resolver_ip=ip,
+        resolver_name=ip,
+        domain="example.com",
+        record_type="A",
+        start_time=1000.0,
+        end_time=1000.0 + latency_ms / 1000,
+        latency_ms=latency_ms,
+        status=status,
+        answers=["192.0.2.9"] if status == QueryStatus.SUCCESS else [],
+        ttl=60 if status == QueryStatus.SUCCESS else None,
+        error_message=None if status == QueryStatus.SUCCESS else status.value,
+    )
+
+
+def dead(ip=DEAD):
+    return query(ip, 1000.0, QueryStatus.TIMEOUT)
+
+
+def live(latency_ms=20.0):
+    return query(LIVE, latency_ms, QueryStatus.SUCCESS)
+
+
+def run(args, results):
+    """Run a DNS command with the network call stubbed; return plain output."""
+    with patch(f"{CLI}.DNSQueryEngine.run_benchmark", return_value=results):
+        result = CliRunner().invoke(cli, ["dns", *args])
+    assert result.exit_code == 0, result.output
+    return re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+
+
+def assert_no_nan(text):
+    assert not re.search(r"\bnan\b", text, re.IGNORECASE), text
+
+
+# Shared helpers
+@pytest.mark.parametrize(
+    "value, kwargs, expected",
+    [
+        (12.345, {}, "12.35 ms"),
+        (0.0, {}, "0.00 ms"),
+        (12.345, {"width": 9}, " 12.35 ms"),
+        (12345.678, {"width": 9}, "12345.68 ms"),
+        (12.345, {"unit": ""}, "12.35"),
+        (float("nan"), {}, "N/A"),
+        (float("nan"), {"width": 9}, "      N/A"),
+        (float("nan"), {"unit": ""}, "N/A"),
+        (float("inf"), {}, "N/A"),
+        (None, {}, "N/A"),
+    ],
+)
+def test_format_latency(value, kwargs, expected):
+    assert format_latency(value, **kwargs) == expected
+
+
+# Monitoring
+class FakeClock:
+    """Time moves only when the command sleeps, so the check count is exact."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def run_monitoring(results, log_file):
+    clock = FakeClock()
+    with patch(f"{CLI}.time", SimpleNamespace(time=clock.time, sleep=clock.sleep)):
+        return run(
+            [
+                "monitoring",
+                *("--resolvers", f"{DEAD},{LIVE}"),
+                *("--domains", "example.com"),
+                *("--interval", "2"),
+                *("--duration", "2"),
+                *("--alert-latency", "150"),
+                *("--alert-failure-rate", "10"),
+                *("--output", str(log_file)),
+            ],
+            results,
+        )
+
+
+def test_monitoring_no_successful_query(tmp_path):
+    log_file = tmp_path / "dns.log"
+    output = run_monitoring([dead()], log_file)
+    log = log_file.read_text(encoding="utf-8")
+
+    assert_no_nan(output)
+    assert_no_nan(log)
+    # Checks at t=0 and t=2.
+    assert output.count(f"  {DEAD:<20} 🔴       N/A  🔴   0.0%\n") == 2
+    assert log.count(f"] {DEAD}: N/A, 0.0% success\n") == 2
+
+    alert = f"⚠️  {DEAD}: High failure rate (100.0%)"
+    assert output.count(alert) == 2
+    assert log.count(f"ALERT: {alert}") == 2
+    assert "High latency" not in output
+
+
+def test_monitoring_one_failed_one_answering(tmp_path):
+    log_file = tmp_path / "dns.log"
+    output = run_monitoring([dead(), live(200.0)], log_file)
+    log = log_file.read_text(encoding="utf-8")
+
+    assert_no_nan(output)
+    assert_no_nan(log)
+    assert f"  {DEAD:<20} 🔴       N/A  🔴   0.0%\n" in output
+    assert f"  {LIVE:<20} 🔴 200.00 ms  🟢 100.0%\n" in output
+    assert f"] {LIVE}: 200.00 ms, 100.0% success\n" in log
+    assert f"{DEAD}: High failure rate (100.0%)" in output
+    assert f"{LIVE}: High latency (200.00 ms)" in output
+    assert f"{DEAD}: High latency" not in output

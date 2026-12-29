@@ -24,7 +24,7 @@ from net_benchmark.dns_benchmark.exporters import (
     ExportBundle,
     PDFExporter,
 )
-from net_benchmark.utils.helpers import create_progress_bar
+from net_benchmark.utils.helpers import create_progress_bar, format_latency
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -1280,7 +1280,7 @@ def monitoring(
                 )
                 status_line = (
                     f"  {stats.resolver_name:<20} "
-                    f"{latency_indicator} {stats.avg_latency:>6.2f} ms  "
+                    f"{latency_indicator} {format_latency(stats.avg_latency, width=9)}  "
                     f"{success_indicator} {stats.success_rate:>5.1f}%"
                 )
                 click.echo(status_line)
@@ -1288,7 +1288,8 @@ def monitoring(
                 if log_file:
                     log_file.write(
                         f"[{check_time}] {stats.resolver_name}: "
-                        f"{stats.avg_latency:.2f} ms, {stats.success_rate:.1f}% success\n"
+                        f"{format_latency(stats.avg_latency)}, "
+                        f"{stats.success_rate:.1f}% success\n"
                     )
 
             if alerts:
