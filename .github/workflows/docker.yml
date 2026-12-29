@@ -224,7 +224,7 @@ jobs:
       # before trusting this on a real release.
       - name: Docker Scout — block on new fixable critical/high CVEs
         if: startsWith(matrix.registry_image, 'joeovo/')
-        uses: docker/scout-action@v1
+        uses: docker/scout-action@4bbf17a9da65a7b5497361bb407e88cc9548f69c # v1.28.0
         with:
           command: compare
           image: ${{ matrix.registry_image }}:${{ needs.wait-for-pypi.outputs.version }}${{ matrix.variant.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-amd64
