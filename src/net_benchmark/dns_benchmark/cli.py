@@ -761,7 +761,8 @@ def top(
             if failed_resolvers and not quiet:
                 click.echo(
                     warning(
-                        "⚠️ Some resolvers returned no successful queries and were excluded from ranking"
+                        f"⚠️ No successful query from {len(failed_resolvers)} of "
+                        f"{len(resolver_stats)} resolvers (ranked last)"
                     )
                 )
             if not quiet:

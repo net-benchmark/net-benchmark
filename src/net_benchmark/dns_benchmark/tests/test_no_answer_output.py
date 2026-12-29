@@ -323,3 +323,29 @@ def test_benchmark_pdf_table(tmp_path, results, expected):
         value = "N/A" if latency is None else "20.0"
         # Columns: IP address, min, avg, max, std dev, P95, success rate
         assert re.findall(r"<td>(.*?)</td>", cells)[1:5] == [value] * 3 + ["N/A"]
+
+
+@pytest.mark.parametrize("metric", ["latency", "success", "reliability"])
+@pytest.mark.parametrize(
+    "results, message",
+    [
+        ([dead(), dead(DEAD_2)], "No successful query from 2 of 2 resolvers"),
+        ([dead(), live(), dead(DEAD_2)], "No successful query from 2 of 3 resolvers"),
+        ([live()], None),
+    ],
+    ids=["all-failed", "some-failed", "none-failed"],
+)
+def test_top_message_matches_ranking(tmp_path, results, message, metric):
+    output_file = tmp_path / "top.json"
+    output = run_top(results, output_file, metric)
+
+    assert "excluded from ranking" not in output
+    if message is None:
+        assert "No successful query" not in output
+    else:
+        assert f"{message} (ranked last)" in output
+
+    rows = strict_json(output_file.read_text(encoding="utf-8"))["top_resolvers"]
+    answered = [row["successful_queries"] > 0 for row in rows]
+    assert len(rows) == len(results)
+    assert answered == sorted(answered, reverse=True)
