@@ -4,6 +4,7 @@ BenchmarkAnalyzer reports NaN latency for such a resolver. These tests stub only
 the network call and run the real analyzer, so the commands receive a real NaN.
 """
 
+import csv
 import json
 import re
 from types import SimpleNamespace
@@ -205,3 +206,59 @@ def test_compare_one_failed_one_answering(tmp_path):
     data = strict_json(output_file.read_text(encoding="utf-8"))
     latency = {row["resolver"]: row["avg_latency_ms"] for row in data["comparison"]}
     assert latency == {DEAD: None, LIVE: 20.0}
+
+
+# Top
+def run_top(results, output_file, metric="latency"):
+    resolvers = [{"name": r.resolver_name, "ip": r.resolver_ip} for r in results]
+    with patch(f"{CLI}.ResolverManager.get_all_resolvers", return_value=resolvers):
+        return run(
+            ["top", "-d", "example.com", "-m", metric, "-o", str(output_file)], results
+        )
+
+
+TOP_CASES = pytest.mark.parametrize(
+    "results, expected",
+    [
+        ([dead(), dead(DEAD_2)], [(DEAD, None), (DEAD_2, None)]),
+        ([dead(), live()], [(LIVE, 20.0), (DEAD, None)]),
+    ],
+    ids=["all-failed", "one-failed-one-answering"],
+)
+
+
+@TOP_CASES
+@pytest.mark.parametrize("metric", ["latency", "success", "reliability"])
+def test_top_screen_and_json(tmp_path, results, expected, metric):
+    output_file = tmp_path / "top.json"
+    output = run_top(results, output_file, metric)
+
+    assert_no_nan(output)
+    shown = re.findall(r"Avg Latency: (.+)", output)
+    assert shown == [format_latency(latency) for _, latency in expected]
+
+    rows = strict_json(output_file.read_text(encoding="utf-8"))["top_resolvers"]
+    assert [(row["name"], row["avg_latency_ms"]) for row in rows] == expected
+
+
+@TOP_CASES
+def test_top_csv(tmp_path, results, expected):
+    output_file = tmp_path / "top.csv"
+    run_top(results, output_file)
+
+    with output_file.open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [(row["Resolver"], row["Avg Latency (ms)"]) for row in rows] == [
+        (name, format_latency(latency, unit="")) for name, latency in expected
+    ]
+
+
+@TOP_CASES
+def test_top_txt(tmp_path, results, expected):
+    output_file = tmp_path / "top.txt"
+    run_top(results, output_file)
+
+    text = output_file.read_text(encoding="utf-8")
+    assert_no_nan(text)
+    shown = re.findall(r"Avg Latency: (.+)", text)
+    assert shown == [format_latency(latency) for _, latency in expected]

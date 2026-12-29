@@ -666,11 +666,7 @@ def top(
                     else "🥈" if rank == 2 else "🥉" if rank == 3 else f"{rank}."
                 )
                 click.echo(Fore.CYAN + f"{medal} {name}" + Style.RESET_ALL)
-                latency_str = (
-                    f"{stats.avg_latency:.2f} ms"
-                    if stats.avg_latency is not None
-                    else "N/A"
-                )
+                latency_str = format_latency(stats.avg_latency)
                 click.echo(
                     f"   Avg Latency: {Fore.GREEN}{latency_str}{Style.RESET_ALL}"
                 )
@@ -710,7 +706,7 @@ def top(
                     ],
                 }
                 with open(output_path, "w", encoding="utf-8") as f:
-                    json.dump(export_data, f, indent=2)
+                    f.write(to_json(export_data))
 
             elif ext == ".csv":
                 import csv
@@ -732,11 +728,7 @@ def top(
                             [
                                 i,
                                 name,
-                                (
-                                    f"{stats.avg_latency:.2f}"
-                                    if stats.avg_latency is not None
-                                    else "N/A"
-                                ),
+                                format_latency(stats.avg_latency, unit=""),
                                 f"{stats.success_rate:.1f}",
                                 stats.successful_queries,
                                 stats.total_queries,
@@ -755,9 +747,7 @@ def top(
                     for rank, (name, stats, score) in enumerate(top_resolvers, 1):
                         f.write(f"{rank}. {name}\n")
                         f.write(
-                            f"   Avg Latency: {stats.avg_latency:.2f} ms\n"
-                            if stats.avg_latency is not None
-                            else "   Avg Latency: N/A\n"
+                            f"   Avg Latency: {format_latency(stats.avg_latency)}\n"
                         )
                         f.write(f"   Success Rate: {stats.success_rate:.1f}%\n")
                         f.write(
