@@ -1084,7 +1084,13 @@ class TestLoadTest:
         assert result.exit_code == 0
         assert "Target file not found" in result.output
 
-    def test_sustained_missing_rps(self, runner):
+    # --- 0.6.3: exit 2, not 0. --rps 0 offers no load either, so it is refused
+    # the same way as a missing --rps.
+    @pytest.mark.parametrize("rps_args", [[], ["--rps", "0"]])
+    def test_sustained_missing_rps(
+        self, runner, mock_load_test_components, tmp_path, rps_args
+    ):
+        out = tmp_path / "results"
         result = runner.invoke(
             http,
             [
@@ -1094,10 +1100,16 @@ class TestLoadTest:
                 "sustained",
                 "--duration",
                 "5",
+                "--output",
+                str(out),
+                *rps_args,
             ],
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "--mode sustained requires --rps" in result.output
+        # Refused before any engine exists, so no request can have been sent.
+        mock_load_test_components.assert_not_called()
+        assert not out.exists()
 
     def test_throughput_mode_exports(self, runner, mock_load_test_components):
         result = runner.invoke(

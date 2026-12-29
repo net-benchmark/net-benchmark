@@ -1749,9 +1749,11 @@ def load_test(
 
     mode_normalized = mode.lower().replace("-", "_")  # "ramp-up" -> "ramp_up"
 
+    # --- 0.6.3: a usage error (exit 2), like a malformed --threshold. Printing
+    # the message and returning exited 0, so a CI job that had measured nothing
+    # was reported as a pass.
     if mode_normalized == "sustained" and not rps:
-        click.echo(error("--mode sustained requires --rps."))
-        return
+        raise click.UsageError("--mode sustained requires --rps.")
     # --- 0.5.2: validated before anything runs, like the thresholds above.
     if workers < 1:
         click.echo(error("--workers must be >= 1."))
