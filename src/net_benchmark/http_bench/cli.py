@@ -1721,9 +1721,12 @@ def load_test(
         net-benchmark http load-test --use-defaults --mode ramp-up \\
             --start-concurrency 5 --ramp-concurrency 100 --ramp-duration 20 --hold-duration 10
     """
+    # --- 0.6.3: every validation failure in this command is a usage error
+    # (exit 2), like a malformed --threshold and like `ssl check`. Printing the
+    # message and returning exited 0, so a CI job that had measured nothing was
+    # reported as a pass.
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     try:
         target_list = (
@@ -1732,15 +1735,20 @@ def load_test(
             else TargetManager.parse_targets_input(targets).targets
         )
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
+        raise click.UsageError(f"Could not load targets: {e}")
 
     # --- 0.5.1: normalize each target the same way `compare` does, so bare
     # hostnames work without forcing the person to type https://.
     target_list = [
         t if t.startswith(("http://", "https://")) else "https://" + t
         for t in (t.strip() for t in target_list)
+        if t
     ]
+    # --- 0.6.3: "," and a file holding only comments parse to an empty list
+    # without an error. A run over no targets ends at once and passes every
+    # threshold, so it is refused here.
+    if not target_list:
+        raise click.UsageError("No targets found in --targets.")
 
     # 0.5.2 — parse these BEFORE running anything. A malformed --threshold or
     # --expected-status should fail immediately, not after a 60-second run.
@@ -1750,16 +1758,13 @@ def load_test(
     mode_normalized = mode.lower().replace("-", "_")  # "ramp-up" -> "ramp_up"
 
     if mode_normalized == "sustained" and not rps:
-        click.echo(error("--mode sustained requires --rps."))
-        return
+        raise click.UsageError("--mode sustained requires --rps.")
     # --- 0.5.2: validated before anything runs, like the thresholds above.
     if workers < 1:
-        click.echo(error("--workers must be >= 1."))
-        return
+        raise click.UsageError("--workers must be >= 1.")
 
     if start_at is not None and start_delay is not None:
-        click.echo(error("Use --start-at or --start-delay, not both."))
-        return
+        raise click.UsageError("Use --start-at or --start-delay, not both.")
     if start_delay is not None:
         start_at = time.time() + start_delay
     if start_at is not None and not quiet:
@@ -1772,19 +1777,30 @@ def load_test(
         # a spawned child. Said out loud rather than silently printing nothing.
         click.echo(warning("--live has no effect with --workers > 1; ignoring it."))
 
-    output_formats = [f.strip().lower() for f in formats.split(",")]
+    # --- 0.6.3: empty entries are skipped, as in merge-load-test, so
+    # --formats '' means "no exports". "".split(",") is [""], which the check
+    # below refused as an unknown format.
+    output_formats = [f.strip().lower() for f in formats.split(",") if f.strip()]
     allowed = {"csv", "excel", "pdf", "json"}
     for fmt in output_formats:
         if fmt not in allowed:
-            click.echo(
-                error(f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json.")
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json."
             )
-            return
     if "json" in output_formats:
         json_output = True
+    # --- 0.6.3: --json is an export of its own, so --formats '' --json still
+    # writes the JSON file.
+    exports_enabled = bool(output_formats) or json_output
 
     output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
+    if exports_enabled:
+        output_path.mkdir(parents=True, exist_ok=True)
+    elif emit_summary and emit_summary != "-":
+        # --- 0.6.3: --output is not created when nothing is exported to it. A
+        # summary path inside a missing folder would otherwise fail only after
+        # the whole run, losing the one file the node exists to produce.
+        Path(emit_summary).parent.mkdir(parents=True, exist_ok=True)
 
     extra_headers: Dict[str, str] = {}
     if headers:
@@ -2119,7 +2135,10 @@ def load_test(
         base_name = f"net_benchmark.load_test_{mode_normalized}_{timestamp}"
 
         if not quiet:
-            click.echo(warning("Exporting results…"))
+            if exports_enabled:
+                click.echo(warning("Exporting results…"))
+            else:
+                click.echo(info("No exports requested (--formats is empty)."))
 
         if "csv" in output_formats:
             LoadTestCSVExporter.export_raw_results(
@@ -2174,7 +2193,7 @@ def load_test(
             if not quiet:
                 click.echo(success("JSON export completed!"))
 
-        if not quiet:
+        if exports_enabled and not quiet:
             click.echo(success("All exports completed!"))
             click.echo(info(f"Results saved to: {output_path}"))
 
@@ -2186,12 +2205,15 @@ def load_test(
                 for summary in summaries
             }
             # --- 0.5.2: see the benchmark path.
-            try:
-                HTTPExportBundle.export_threshold_results(
-                    report, str(output_path), base_name
-                )
-            except OSError as exc:
-                click.echo(warning(f"Could not write thresholds CSV: {exc}"))
+            # --- 0.6.3: the thresholds CSV is an export too. The verdict and
+            # the exit code below do not depend on it.
+            if exports_enabled:
+                try:
+                    HTTPExportBundle.export_threshold_results(
+                        report, str(output_path), base_name
+                    )
+                except OSError as exc:
+                    click.echo(warning(f"Could not write thresholds CSV: {exc}"))
             all_ok = True
             for target_url, target_results in report.items():
                 if not _report_thresholds(target_url, target_results, quiet):
