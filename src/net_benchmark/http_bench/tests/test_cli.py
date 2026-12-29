@@ -1070,20 +1070,50 @@ class TestCompare:
 class TestLoadTest:
     def test_missing_targets(self, runner):
         result = runner.invoke(http, ["load-test"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Provide --targets or use --use-defaults" in result.output
 
     def test_invalid_format(self, runner):
         result = runner.invoke(
             http, ["load-test", "--use-defaults", "--formats", "xml"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid format 'xml'" in result.output
 
     def test_file_not_found(self, runner):
         result = runner.invoke(http, ["load-test", "--targets", "nonexistent.txt"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Target file not found" in result.output
+
+    @pytest.mark.parametrize(
+        "args, message",
+        [
+            (["--workers", "0"], "--workers must be >= 1."),
+            (
+                ["--start-at", "1754320000", "--start-delay", "5"],
+                "Use --start-at or --start-delay, not both.",
+            ),
+        ],
+    )
+    def test_invalid_option_values_exit_2_before_the_run(
+        self, runner, mock_load_test_components, tmp_path, args, message
+    ):
+        out = tmp_path / "results"
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--output",
+                str(out),
+                *args,
+            ],
+        )
+        assert result.exit_code == 2
+        assert message in result.output
+        mock_load_test_components.assert_not_called()
+        assert not out.exists()
 
     # --- 0.6.3: exit 2, not 0. --rps 0 offers no load either, so it is refused
     # the same way as a missing --rps.
@@ -1470,6 +1500,7 @@ class TestLoadTest:
                 formats,
             ],
         )
+        assert result.exit_code == 2
         assert "Invalid format 'xml'" in result.output
         mock_load_test_components.assert_not_called()
         assert not out.exists()

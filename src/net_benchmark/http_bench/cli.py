@@ -1721,9 +1721,12 @@ def load_test(
         net-benchmark http load-test --use-defaults --mode ramp-up \\
             --start-concurrency 5 --ramp-concurrency 100 --ramp-duration 20 --hold-duration 10
     """
+    # --- 0.6.3: every validation failure in this command is a usage error
+    # (exit 2), like a malformed --threshold and like `ssl check`. Printing the
+    # message and returning exited 0, so a CI job that had measured nothing was
+    # reported as a pass.
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     try:
         target_list = (
@@ -1732,8 +1735,7 @@ def load_test(
             else TargetManager.parse_targets_input(targets).targets
         )
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
+        raise click.UsageError(f"Could not load targets: {e}")
 
     # --- 0.5.1: normalize each target the same way `compare` does, so bare
     # hostnames work without forcing the person to type https://.
@@ -1749,19 +1751,14 @@ def load_test(
 
     mode_normalized = mode.lower().replace("-", "_")  # "ramp-up" -> "ramp_up"
 
-    # --- 0.6.3: a usage error (exit 2), like a malformed --threshold. Printing
-    # the message and returning exited 0, so a CI job that had measured nothing
-    # was reported as a pass.
     if mode_normalized == "sustained" and not rps:
         raise click.UsageError("--mode sustained requires --rps.")
     # --- 0.5.2: validated before anything runs, like the thresholds above.
     if workers < 1:
-        click.echo(error("--workers must be >= 1."))
-        return
+        raise click.UsageError("--workers must be >= 1.")
 
     if start_at is not None and start_delay is not None:
-        click.echo(error("Use --start-at or --start-delay, not both."))
-        return
+        raise click.UsageError("Use --start-at or --start-delay, not both.")
     if start_delay is not None:
         start_at = time.time() + start_delay
     if start_at is not None and not quiet:
@@ -1781,10 +1778,9 @@ def load_test(
     allowed = {"csv", "excel", "pdf", "json"}
     for fmt in output_formats:
         if fmt not in allowed:
-            click.echo(
-                error(f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json.")
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json."
             )
-            return
     if "json" in output_formats:
         json_output = True
     # --- 0.6.3: --json is an export of its own, so --formats '' --json still
