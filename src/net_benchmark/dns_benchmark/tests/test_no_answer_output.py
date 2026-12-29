@@ -4,6 +4,7 @@ BenchmarkAnalyzer reports NaN latency for such a resolver. These tests stub only
 the network call and run the real analyzer, so the commands receive a real NaN.
 """
 
+import json
 import re
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from click.testing import CliRunner
 
 from net_benchmark.cli import cli
 from net_benchmark.dns_benchmark.core import DNSQueryResult, QueryStatus
-from net_benchmark.utils.helpers import format_latency
+from net_benchmark.utils.helpers import format_latency, to_json
 
 CLI = "net_benchmark.dns_benchmark.cli"
 DEAD = "192.0.2.1"
@@ -57,6 +58,15 @@ def assert_no_nan(text):
     assert not re.search(r"\bnan\b", text, re.IGNORECASE), text
 
 
+def strict_json(text):
+    """Parse JSON, rejecting the NaN and Infinity that json.loads accepts."""
+
+    def reject(constant):
+        raise ValueError(f"not valid JSON: {constant}")
+
+    return json.loads(text, parse_constant=reject)
+
+
 # Shared helpers
 @pytest.mark.parametrize(
     "value, kwargs, expected",
@@ -75,6 +85,21 @@ def assert_no_nan(text):
 )
 def test_format_latency(value, kwargs, expected):
     assert format_latency(value, **kwargs) == expected
+
+
+def test_to_json_writes_null_for_non_finite():
+    data = {
+        "nan": float("nan"),
+        "rows": [{"inf": float("inf")}, (float("-inf"), 1.5)],
+        "kept": [0.0, 0, True, None, "NaN"],
+    }
+    assert strict_json(to_json(data)) == {
+        "nan": None,
+        "rows": [{"inf": None}, [None, 1.5]],
+        "kept": [0.0, 0, True, None, "NaN"],
+    }
+    # The caller's data is not modified.
+    assert data["nan"] != data["nan"]
 
 
 # Monitoring
@@ -139,3 +164,44 @@ def test_monitoring_one_failed_one_answering(tmp_path):
     assert f"{DEAD}: High failure rate (100.0%)" in output
     assert f"{LIVE}: High latency (200.00 ms)" in output
     assert f"{DEAD}: High latency" not in output
+
+
+# Compare
+def run_compare(resolvers, results, output_file):
+    return run(
+        ["compare", *resolvers, "-d", "example.com", "-o", str(output_file)], results
+    )
+
+
+def test_compare_all_failed(tmp_path):
+    output_file = tmp_path / "cmp.json"
+    output = run_compare([DEAD, DEAD_2], [dead(), dead(DEAD_2)], output_file)
+
+    assert_no_nan(output)
+    for ip in (DEAD, DEAD_2):
+        assert re.search(rf"^{re.escape(ip)} +N/A +0\.0% +0/1$", output, re.MULTILINE)
+    assert output.count("No resolver answered any query") == 1
+    assert "Fastest" not in output
+    assert "Most Reliable" not in output
+
+    rows = strict_json(output_file.read_text(encoding="utf-8"))["comparison"]
+    assert [row["resolver"] for row in rows] == [DEAD, DEAD_2]
+    for row in rows:
+        assert row["avg_latency_ms"] is None
+        assert row["median_latency_ms"] is None
+        assert row["success_rate"] == 0.0
+
+
+def test_compare_one_failed_one_answering(tmp_path):
+    output_file = tmp_path / "cmp.json"
+    output = run_compare([DEAD, LIVE], [dead(), live()], output_file)
+
+    assert_no_nan(output)
+    assert re.search(rf"^{re.escape(DEAD)} +N/A +0\.0% +0/1$", output, re.MULTILINE)
+    assert f"Fastest: {LIVE} (20.00 ms)" in output
+    assert f"Most Reliable: {LIVE} (100.0%)" in output
+    assert "No resolver answered any query" not in output
+
+    data = strict_json(output_file.read_text(encoding="utf-8"))
+    latency = {row["resolver"]: row["avg_latency_ms"] for row in data["comparison"]}
+    assert latency == {DEAD: None, LIVE: 20.0}

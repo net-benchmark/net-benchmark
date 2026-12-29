@@ -24,7 +24,7 @@ from net_benchmark.dns_benchmark.exporters import (
     ExportBundle,
     PDFExporter,
 )
-from net_benchmark.utils.helpers import create_progress_bar, format_latency
+from net_benchmark.utils.helpers import create_progress_bar, format_latency, to_json
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -985,6 +985,7 @@ def compare(
             )
 
             for name, stats in sorted_stats:
+                # NaN is below no threshold, so a missing latency is red
                 latency_color = (
                     Fore.GREEN
                     if stats.avg_latency < 50
@@ -997,27 +998,32 @@ def compare(
                 )
                 click.echo(
                     f"{name:<20} "
-                    f"{latency_color}{stats.avg_latency:>6.2f} ms{Style.RESET_ALL}{'':>4} "
+                    f"{latency_color}{format_latency(stats.avg_latency, width=9)}{Style.RESET_ALL}{'':>4} "
                     f"{success_color}{stats.success_rate:>6.1f}%{Style.RESET_ALL}{'':>6} "
                     f"{stats.successful_queries}/{stats.total_queries}"
                 )
 
             click.echo()
-            fastest = min(sorted_stats, key=lambda x: x[1].avg_latency)
-            most_reliable = max(sorted_stats, key=lambda x: x[1].success_rate)
+            # --- 0.6.3: only a resolver with a successful query can win
+            answered = [item for item in sorted_stats if item[1].successful_queries > 0]
+            if answered:
+                fastest = min(answered, key=lambda x: x[1].avg_latency)
+                most_reliable = max(answered, key=lambda x: x[1].success_rate)
 
-            click.echo(
-                Fore.GREEN
-                + "🏆 Fastest: "
-                + Style.RESET_ALL
-                + f"{fastest[0]} ({fastest[1].avg_latency:.2f} ms)"
-            )
-            click.echo(
-                Fore.GREEN
-                + "🛡️  Most Reliable: "
-                + Style.RESET_ALL
-                + f"{most_reliable[0]} ({most_reliable[1].success_rate:.1f}%)"
-            )
+                click.echo(
+                    Fore.GREEN
+                    + "🏆 Fastest: "
+                    + Style.RESET_ALL
+                    + f"{fastest[0]} ({format_latency(fastest[1].avg_latency)})"
+                )
+                click.echo(
+                    Fore.GREEN
+                    + "🛡️  Most Reliable: "
+                    + Style.RESET_ALL
+                    + f"{most_reliable[0]} ({most_reliable[1].success_rate:.1f}%)"
+                )
+            else:
+                click.echo(warning("No resolver answered any query"))
 
             if show_details:
                 click.echo(success("📋 Per-Domain Breakdown:\n"))
@@ -1069,7 +1075,7 @@ def compare(
                     ],
                 }
                 with open(output_path, "w", encoding="utf-8") as f:
-                    json.dump(export_data, f, indent=2)
+                    f.write(to_json(export_data))
             else:
                 CSVExporter.export_summary_statistics(analyzer, str(output_path))
 
