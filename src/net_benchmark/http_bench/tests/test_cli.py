@@ -1,5 +1,6 @@
 """CLI integration tests for http benchmark commands."""
 
+import json
 import os
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1292,6 +1293,186 @@ class TestLoadTest:
         from net_benchmark.http_bench.cli import LoadTestCSVExporter
 
         LoadTestCSVExporter.export_raw_results.assert_called_once()
+
+    # ------------------------------------------------------------------
+    # --- 0.6.3: --formats '' means "no exports"
+    # ------------------------------------------------------------------
+    @pytest.mark.parametrize("formats", ["", " ", ","])
+    def test_empty_formats_writes_only_the_emitted_summary(
+        self, runner, mock_load_test_components, tmp_path, monkeypatch, formats
+    ):
+        """The per-node command from the multi-machine section of the guide."""
+        # --output is left at its default, a path relative to the cwd, so a
+        # stray results folder would show up in tmp_path.
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--mode",
+                "sustained",
+                "--rps",
+                "250",
+                "--duration",
+                "60",
+                "--worker-id",
+                "hel1",
+                "--region",
+                "eu-north",
+                "--emit-summary",
+                "hel1.json",
+                "--formats",
+                formats,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Invalid format" not in result.output
+        mock_load_test_components.assert_called_once()
+
+        assert [p.name for p in tmp_path.iterdir()] == ["hel1.json"]
+        payload = json.loads((tmp_path / "hel1.json").read_text(encoding="utf-8"))
+        assert [s["target"] for s in payload] == ["https://example.com"]
+
+        from net_benchmark.http_bench import cli as cli_module
+
+        assert cli_module.LoadTestCSVExporter.mock_calls == []
+        assert cli_module.LoadTestExcelExporter.mock_calls == []
+        assert cli_module.LoadTestPDFExporter.mock_calls == []
+        assert cli_module.LoadTestExportBundle.mock_calls == []
+
+        assert "Worker summary written to: hel1.json" in result.output
+        assert "No exports requested" in result.output
+        assert "Exporting results" not in result.output
+        assert "All exports completed" not in result.output
+        assert "Results saved to" not in result.output
+
+    def test_empty_formats_emits_summary_into_missing_folder(
+        self, runner, mock_load_test_components, tmp_path
+    ):
+        """--output is not created without exports, so a summary path inside it
+        must not fail once the run is already over."""
+        summary = tmp_path / "nodes" / "hel1.json"
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--output",
+                str(summary.parent),
+                "--emit-summary",
+                str(summary),
+                "--formats",
+                "",
+                "--quiet",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert [p.name for p in summary.parent.iterdir()] == ["hel1.json"]
+
+    def test_empty_formats_with_json_flag_still_exports_json(
+        self, runner, mock_load_test_components, tmp_path
+    ):
+        out = tmp_path / "results"
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--output",
+                str(out),
+                "--formats",
+                "",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert out.is_dir()
+        assert "All exports completed" in result.output
+
+        from net_benchmark.http_bench import cli as cli_module
+
+        cli_module.LoadTestExportBundle.export_json.assert_called_once()
+        assert cli_module.LoadTestCSVExporter.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "threshold, exit_code", [("success_rate>=99", 1), ("success_rate>=90", 0)]
+    )
+    def test_empty_formats_still_evaluates_thresholds(
+        self,
+        runner,
+        mock_load_test_components,
+        tmp_path,
+        monkeypatch,
+        threshold,
+        exit_code,
+    ):
+        # success_rate, not a latency: make_summary() reports 95% success but
+        # leaves responded_requests at 0, which drops every latency metric.
+        monkeypatch.chdir(tmp_path)
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--formats",
+                "",
+                "--threshold",
+                threshold,
+            ],
+        )
+        assert result.exit_code == exit_code, result.output
+        assert f"{threshold}  actual=95.00" in result.output
+        assert "Could not write thresholds CSV" not in result.output
+        assert list(tmp_path.iterdir()) == []
+
+    def test_empty_entry_next_to_a_format_is_skipped(
+        self, runner, mock_load_test_components, tmp_path
+    ):
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--output",
+                str(tmp_path),
+                "--formats",
+                "csv,",
+                "--quiet",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        from net_benchmark.http_bench import cli as cli_module
+
+        cli_module.LoadTestCSVExporter.export_raw_results.assert_called_once()
+        assert cli_module.LoadTestExcelExporter.mock_calls == []
+
+    @pytest.mark.parametrize("formats", ["xml", ",xml", "csv,xml"])
+    def test_unknown_format_is_refused_before_the_run(
+        self, runner, mock_load_test_components, tmp_path, formats
+    ):
+        out = tmp_path / "results"
+        result = runner.invoke(
+            http,
+            [
+                "load-test",
+                "--targets",
+                "https://example.com",
+                "--output",
+                str(out),
+                "--formats",
+                formats,
+            ],
+        )
+        assert "Invalid format 'xml'" in result.output
+        mock_load_test_components.assert_not_called()
+        assert not out.exists()
 
 
 class TestHelperFunctions:

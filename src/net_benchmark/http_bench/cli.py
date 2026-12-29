@@ -1774,7 +1774,10 @@ def load_test(
         # a spawned child. Said out loud rather than silently printing nothing.
         click.echo(warning("--live has no effect with --workers > 1; ignoring it."))
 
-    output_formats = [f.strip().lower() for f in formats.split(",")]
+    # --- 0.6.3: empty entries are skipped, as in merge-load-test, so
+    # --formats '' means "no exports". "".split(",") is [""], which the check
+    # below refused as an unknown format.
+    output_formats = [f.strip().lower() for f in formats.split(",") if f.strip()]
     allowed = {"csv", "excel", "pdf", "json"}
     for fmt in output_formats:
         if fmt not in allowed:
@@ -1784,9 +1787,18 @@ def load_test(
             return
     if "json" in output_formats:
         json_output = True
+    # --- 0.6.3: --json is an export of its own, so --formats '' --json still
+    # writes the JSON file.
+    exports_enabled = bool(output_formats) or json_output
 
     output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
+    if exports_enabled:
+        output_path.mkdir(parents=True, exist_ok=True)
+    elif emit_summary and emit_summary != "-":
+        # --- 0.6.3: --output is not created when nothing is exported to it. A
+        # summary path inside a missing folder would otherwise fail only after
+        # the whole run, losing the one file the node exists to produce.
+        Path(emit_summary).parent.mkdir(parents=True, exist_ok=True)
 
     extra_headers: Dict[str, str] = {}
     if headers:
@@ -2121,7 +2133,10 @@ def load_test(
         base_name = f"net_benchmark.load_test_{mode_normalized}_{timestamp}"
 
         if not quiet:
-            click.echo(warning("Exporting results…"))
+            if exports_enabled:
+                click.echo(warning("Exporting results…"))
+            else:
+                click.echo(info("No exports requested (--formats is empty)."))
 
         if "csv" in output_formats:
             LoadTestCSVExporter.export_raw_results(
@@ -2176,7 +2191,7 @@ def load_test(
             if not quiet:
                 click.echo(success("JSON export completed!"))
 
-        if not quiet:
+        if exports_enabled and not quiet:
             click.echo(success("All exports completed!"))
             click.echo(info(f"Results saved to: {output_path}"))
 
@@ -2188,12 +2203,15 @@ def load_test(
                 for summary in summaries
             }
             # --- 0.5.2: see the benchmark path.
-            try:
-                HTTPExportBundle.export_threshold_results(
-                    report, str(output_path), base_name
-                )
-            except OSError as exc:
-                click.echo(warning(f"Could not write thresholds CSV: {exc}"))
+            # --- 0.6.3: the thresholds CSV is an export too. The verdict and
+            # the exit code below do not depend on it.
+            if exports_enabled:
+                try:
+                    HTTPExportBundle.export_threshold_results(
+                        report, str(output_path), base_name
+                    )
+                except OSError as exc:
+                    click.echo(warning(f"Could not write thresholds CSV: {exc}"))
             all_ok = True
             for target_url, target_results in report.items():
                 if not _report_thresholds(target_url, target_results, quiet):
