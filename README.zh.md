@@ -1861,9 +1861,8 @@ net-benchmark http load-test -t https://api.example.com/cart \
 
 ```bash
 # 1. 选定屏障——打印出可粘贴到每个节点的 epoch。
-net-benchmark http load-test -t https://example.com \
-  --duration 60 --start-delay 120 --quiet
-# [i]   Start barrier: 1754320000.000 (epoch seconds, UTC)
+echo $(( $(date +%s) + 120 ))
+# 1754320000
 
 # 2. 每个节点使用「完全相同」的 --start-at，各自的标签与速率份额。
 net-benchmark http load-test -t https://example.com \

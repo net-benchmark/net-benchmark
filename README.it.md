@@ -1895,9 +1895,8 @@ contro una barriera condivisa e poi unisci i risultati.
 
 ```bash
 # 1. Pick the barrier — prints the epoch to paste onto every node.
-net-benchmark http load-test -t https://example.com \
-  --duration 60 --start-delay 120 --quiet
-# [i]   Start barrier: 1754320000.000 (epoch seconds, UTC)
+echo $(( $(date +%s) + 120 ))
+# 1754320000
 
 # 2. Every node: IDENTICAL --start-at, its own labels and rate share.
 net-benchmark http load-test -t https://example.com \
