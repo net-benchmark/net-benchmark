@@ -77,6 +77,7 @@ def strict_json(text):
         (12.345, {"width": 9}, " 12.35 ms"),
         (12345.678, {"width": 9}, "12345.68 ms"),
         (12.345, {"unit": ""}, "12.35"),
+        (12.345, {"unit": "", "decimals": 1}, "12.3"),
         (float("nan"), {}, "N/A"),
         (float("nan"), {"width": 9}, "      N/A"),
         (float("nan"), {"unit": ""}, "N/A"),
@@ -262,3 +263,63 @@ def test_top_txt(tmp_path, results, expected):
     assert_no_nan(text)
     shown = re.findall(r"Avg Latency: (.+)", text)
     assert shown == [format_latency(latency) for _, latency in expected]
+
+
+# Benchmark
+def run_benchmark(results, output_dir, fmt, *extra):
+    resolvers = ",".join(dict.fromkeys(r.resolver_ip for r in results))
+    run(
+        ["benchmark", "-r", resolvers, "-d", "example.com", "-f", fmt]
+        + ["-o", str(output_dir), *extra],
+        results,
+    )
+
+
+BENCHMARK_CASES = pytest.mark.parametrize(
+    "results, expected",
+    [
+        ([dead(), dead(DEAD_2)], {DEAD: None, DEAD_2: None}),
+        ([dead(), live()], {DEAD: None, LIVE: 20.0}),
+    ],
+    ids=["all-failed", "one-failed-one-answering"],
+)
+
+
+@BENCHMARK_CASES
+def test_benchmark_json(tmp_path, results, expected):
+    run_benchmark(results, tmp_path, "csv", "--json")
+
+    (json_file,) = tmp_path.glob("*.json")
+    data = strict_json(json_file.read_text(encoding="utf-8"))
+    rows = {row["resolver_name"]: row for row in data["resolver_stats"]}
+    for field in ("min_latency", "avg_latency", "median_latency", "max_latency"):
+        assert {name: row[field] for name, row in rows.items()} == expected
+    # A standard deviation needs two successful queries.
+    assert all(row["std_latency"] is None for row in rows.values())
+    assert len(data["raw_results"]) == len(results)
+
+
+@BENCHMARK_CASES
+def test_benchmark_pdf_table(tmp_path, results, expected):
+    pages = []
+
+    class FakeHTML:
+        """Stands in for weasyprint, which is optional and slow."""
+
+        def __init__(self, string):
+            pages.append(string)
+
+        def write_pdf(self, path):
+            pass
+
+    with patch("net_benchmark.dns_benchmark.exporters.HTML", FakeHTML):
+        run_benchmark(results, tmp_path, "pdf")
+
+    (page,) = pages
+    table = page.split("Detailed Statistics", 1)[1]
+    assert_no_nan(table)
+    for name, latency in expected.items():
+        cells = re.search(rf"<tr><td>{re.escape(name)}</td>(.*?)</tr>", table).group(1)
+        value = "N/A" if latency is None else "20.0"
+        # Columns: IP address, min, avg, max, std dev, P95, success rate
+        assert re.findall(r"<td>(.*?)</td>", cells)[1:5] == [value] * 3 + ["N/A"]
