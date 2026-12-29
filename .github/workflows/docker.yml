@@ -116,9 +116,9 @@ jobs:
           tags: |
             ${{ env.DOCKERHUB_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-amd64
             ${{ env.GHCR_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-amd64
-          # --- 0.6.3: SBOM in test runs only, to check that it survives the
-          # manifest assembly. Provenance is already on by default.
-          sbom: ${{ github.event_name == 'workflow_dispatch' }}
+          # --- 0.6.3: SBOM attached to the image, and kept by the manifest
+          # assembly. Provenance is already on by default.
+          sbom: true
 
   build-arm64:
     needs: wait-for-pypi
@@ -177,9 +177,9 @@ jobs:
           tags: |
             ${{ env.DOCKERHUB_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-arm64
             ${{ env.GHCR_IMAGE }}:${{ needs.wait-for-pypi.outputs.version }}${{ steps.tag.outputs.suffix }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.tag_suffix) || '' }}-arm64
-          # --- 0.6.3: SBOM in test runs only, to check that it survives the
-          # manifest assembly. Provenance is already on by default.
-          sbom: ${{ github.event_name == 'workflow_dispatch' }}
+          # --- 0.6.3: SBOM attached to the image, and kept by the manifest
+          # assembly. Provenance is already on by default.
+          sbom: true
 
       - name: Record that this variant was pushed
         id: pushed
@@ -302,10 +302,21 @@ jobs:
         env:
           REF: ${{ matrix.registry_image }}@${{ steps.assemble.outputs.digest }}
         run: |
-          cosign verify \
-            --certificate-identity "https://github.com/net-benchmark/net-benchmark/.github/workflows/docker.yml@${GITHUB_REF}" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "$REF"
+          # --- 0.6.3: Docker Hub can take minutes to list a signature it has
+          # already accepted. Only exit code 10 (no signature found) is
+          # retried, for up to 15 minutes. Any other failure stops at once.
+          for wait in 10 20 30 60 60 60 60 120 120 120 120 120 0; do
+            rc=0
+            cosign verify \
+              --certificate-identity "https://github.com/net-benchmark/net-benchmark/.github/workflows/docker.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$REF" || rc=$?
+            if [ "$rc" -ne 10 ] || [ "$wait" -eq 0 ]; then
+              exit "$rc"
+            fi
+            echo "Registry does not list the signature yet, checking again in ${wait}s"
+            sleep "$wait"
+          done
 
       # Per-arch tags (-amd64/-arm64) exist only so this job can assemble
       # them into the manifest above — the manifest references the images
