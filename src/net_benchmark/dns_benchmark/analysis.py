@@ -111,16 +111,19 @@ class BenchmarkAnalyzer:
                 p95_latency = float(successful_latencies.quantile(0.95))
                 p99_latency = float(successful_latencies.quantile(0.99))
 
-                # Calculate jitter (variance in latency)
-                jitter = (
-                    float(np.std(np.diff(latencies_array)))
-                    if len(latencies_array) > 1
-                    else 0.0
-                )
+                # --- 0.6.3: one query cannot vary. Its standard deviation is
+                # NaN, and max(0, NaN) is 0, the worst score. Same rule as
+                # HTTPAnalyzer.
+                if len(latencies_array) == 1:
+                    jitter = 0.0
+                    consistency_score = 100.0
+                else:
+                    # Calculate jitter (variance in latency)
+                    jitter = float(np.std(np.diff(latencies_array)))
 
-                # Consistency score (inverse of coefficient of variation)
-                cv = std_latency / avg_latency if avg_latency > 0 else 0
-                consistency_score = max(0, 100 - (cv * 100))
+                    # Consistency score (inverse of coefficient of variation)
+                    cv = std_latency / avg_latency if avg_latency > 0 else 0
+                    consistency_score = max(0, 100 - (cv * 100))
             else:
                 min_latency = max_latency = avg_latency = median_latency = (
                     std_latency
