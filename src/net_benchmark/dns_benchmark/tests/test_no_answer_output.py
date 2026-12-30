@@ -10,6 +10,7 @@ import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import openpyxl
 import pytest
 from click.testing import CliRunner
 
@@ -268,7 +269,7 @@ def test_top_txt(tmp_path, results, expected):
 # Benchmark
 def run_benchmark(results, output_dir, fmt, *extra):
     resolvers = ",".join(dict.fromkeys(r.resolver_ip for r in results))
-    run(
+    return run(
         ["benchmark", "-r", resolvers, "-d", "example.com", "-f", fmt]
         + ["-o", str(output_dir), *extra],
         results,
@@ -322,7 +323,15 @@ def test_benchmark_pdf_table(tmp_path, results, expected):
         cells = re.search(rf"<tr><td>{re.escape(name)}</td>(.*?)</tr>", table).group(1)
         value = "N/A" if latency is None else "20.0"
         # Columns: IP address, min, avg, max, std dev, P95, success rate
-        assert re.findall(r"<td>(.*?)</td>", cells)[1:5] == [value] * 3 + ["N/A"]
+        assert re.findall(r"<td>(.*?)</td>", cells)[1:6] == [
+            *[value] * 3,
+            "N/A",
+            value,
+        ]
+    # Executive summary
+    overall = "20.0 ms" if any(expected.values()) else "N/A"
+    assert f"<strong>Average latency:</strong> {overall}</p>" in page
+    assert f"<strong>Median latency:</strong> {overall}</p>" in page
 
 
 @pytest.mark.parametrize("metric", ["latency", "success", "reliability"])
@@ -349,3 +358,78 @@ def test_top_message_matches_ranking(tmp_path, results, message, metric):
     answered = [row["successful_queries"] > 0 for row in rows]
     assert len(rows) == len(results)
     assert answered == sorted(answered, reverse=True)
+
+
+@BENCHMARK_CASES
+def test_benchmark_summary_on_screen(tmp_path, results, expected):
+    output = run_benchmark(results, tmp_path, "csv")
+
+    assert_no_nan(output)
+    overall = "20.00 ms" if any(expected.values()) else "N/A"
+    assert f"Average latency: {overall}" in output
+    assert f"Median latency: {overall}" in output
+
+
+NO_DATA_FIELDS = {
+    "overall": ["overall_avg_latency", "overall_median_latency", "overall_std_latency"],
+    "resolver_stats": ["p95_latency", "p99_latency", "jitter", "consistency_score"],
+    "domain_stats": [
+        "min_latency",
+        "avg_latency",
+        "median_latency",
+        "max_latency",
+        "p95_latency",
+    ],
+    "record_type_stats": ["avg_latency", "p95_latency"],
+    "protocol_stats": ["avg_latency", "median_latency", "p95_latency"],
+}
+
+
+def test_benchmark_exports_are_empty_not_zero_without_data(tmp_path):
+    """Every latency statistic of a failed run is null in JSON, empty in CSV and Excel."""
+    run_benchmark(
+        [dead(), dead(DEAD_2)],
+        tmp_path,
+        "csv,excel",
+        *("--json", "--domain-stats", "--record-type-stats"),
+    )
+
+    (json_file,) = tmp_path.glob("*.json")
+    data = strict_json(json_file.read_text(encoding="utf-8"))
+    for section, fields in NO_DATA_FIELDS.items():
+        rows = data[section] if isinstance(data[section], list) else [data[section]]
+        for row in rows:
+            assert {field: row[field] for field in fields} == dict.fromkeys(fields)
+
+    cells = {}
+    for csv_file in tmp_path.glob("*.csv"):
+        with csv_file.open(encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                cells.update({(csv_file.name, k): v for k, v in row.items()})
+    (excel_file,) = tmp_path.glob("*.xlsx")
+    for sheet in openpyxl.load_workbook(excel_file):
+        header, *rows = sheet.iter_rows(values_only=True)
+        for row in rows:
+            cells.update({(sheet.title, k): v for k, v in zip(header, row)})
+
+    # Raw rows keep the time each failed query took; success rates are a real 0.
+    measured = {
+        key: value
+        for key, value in cells.items()
+        if "raw" not in key[0].lower()
+        and re.search("latency|jitter|consistency|std", str(key[1]), re.IGNORECASE)
+    }
+    assert len(measured) >= 2 * 9 + 2 * 5 + 2 * 2 + 3
+    assert {key: v for key, v in measured.items() if v not in ("", None)} == {}
+
+
+def test_one_failed_domain_does_not_affect_the_others(tmp_path):
+    failed = dead(LIVE)
+    failed.domain = "dead.example"
+    run_benchmark([live(), failed], tmp_path, "csv", "--json", "--domain-stats")
+
+    (json_file,) = tmp_path.glob("*.json")
+    data = strict_json(json_file.read_text(encoding="utf-8"))
+    p95 = {row["domain"]: row["p95_latency"] for row in data["domain_stats"]}
+    assert p95 == {"example.com": 20.0, "dead.example": None}
+    assert data["overall"]["overall_avg_latency"] == 20.0
