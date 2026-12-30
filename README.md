@@ -384,6 +384,7 @@ net-benchmark dns benchmark --resolvers "192.168.1.1" --domains "google.com" --d
 
 ```bash
 net-benchmark dns benchmark \
+  --use-defaults \
   --max-concurrent 200 \
   --iterations 5 \
   --timeout 3.0 \
@@ -411,6 +412,7 @@ net-benchmark dns benchmark \
 net-benchmark dns benchmark \
   --doh \
   --resolvers doh-providers.json \
+  --domains cloudflare.com,ietf.org \
   --dnssec-validate
 ```
 
@@ -432,8 +434,9 @@ net-benchmark dns benchmark \
 
 ```bash
 # Validate DNS migration
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers old-provider.json,new-provider.json \
+  --resolvers dns-providers.json \
   --domains business-domains.txt \
   --output migration-report/ \
   --formats pdf,excel
@@ -519,8 +522,9 @@ net-benchmark dns benchmark \
 ```bash
 # Test new DNS provider before switching
 # (--use-defaults would OVERRIDE --resolvers, so pass --domains instead)
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers current-dns.json,new-dns.json \
+  --resolvers dns-providers.json \
   --domains business-domains.txt \
   --dnssec-validate \
   --output migration-report/ \
@@ -536,7 +540,8 @@ net-benchmark dns benchmark \
 ```bash
 # Compare Pi-hole against public resolvers
 # (resolvers are POSITIONAL arguments, not a --resolvers option)
-net-benchmark dns compare pihole.local 1.1.1.1 8.8.8.8 9.9.9.9 \
+# (192.168.1.2 is the IP address of your Pi-hole)
+net-benchmark dns compare 192.168.1.2 1.1.1.1 8.8.8.8 9.9.9.9 \
   --domains common-sites.txt \
   --iterations 10
 ```

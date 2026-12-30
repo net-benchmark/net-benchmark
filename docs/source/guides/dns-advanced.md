@@ -4,6 +4,7 @@
 
 ```bash
 net-benchmark dns benchmark \
+  --use-defaults \
   --max-concurrent 200 \
   --iterations 5 \
   --timeout 3.0 \
@@ -35,6 +36,7 @@ net-benchmark dns benchmark \
 net-benchmark dns benchmark \
   --doh \
   --resolvers doh-providers.json \
+  --domains cloudflare.com,ietf.org \
   --dnssec-validate
 ```
 
@@ -49,8 +51,10 @@ net-benchmark dns benchmark \
 
 ```bash
 # Validate DNS migration
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers old-provider.json,new-provider.json \
+  --resolvers dns-providers.json \
+  --domains business-domains.txt \
   --output migration-report/ \
   --formats pdf,excel
 ```
