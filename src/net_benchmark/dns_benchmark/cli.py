@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import click
 from colorama import Fore, Style, init
+from dns import rdatatype
 
 from net_benchmark.dns_benchmark.analysis import BenchmarkAnalyzer
 from net_benchmark.dns_benchmark.core import (
@@ -46,6 +47,55 @@ def dns() -> None:
     pass
 
 
+# ── input validation ──────────────────────────────────────────────────────────
+# --- 0.6.3: every mistake in the options of a dns command is a usage error
+# (exit 2), as in the http commands and `ssl check`, and is raised before the
+# first query. Printing the message and returning exited 0, so a CI job that had
+# measured nothing was reported as a pass.
+def _parse_record_types(raw: str) -> List[str]:
+    """Parse --record-types. Every query of an unknown type fails."""
+    record_types = [rt.strip().upper() for rt in raw.split(",") if rt.strip()]
+    if not record_types:
+        raise click.UsageError("No record type in --record-types.")
+    for record_type in record_types:
+        try:
+            rdatatype.from_text(record_type)
+        except (rdatatype.UnknownRdatatype, ValueError):
+            raise click.UsageError(
+                f"Unknown record type '{record_type}' in --record-types."
+            )
+    return record_types
+
+
+def _load_resolvers(raw: str) -> List[Dict[str, str]]:
+    try:
+        return ResolverManager.parse_resolvers_input(raw)
+    except Exception as e:
+        raise click.UsageError(f"Could not load resolvers: {e}")
+
+
+def _load_domains(raw: str) -> List[str]:
+    try:
+        return DomainManager.parse_domains_input(raw)
+    except Exception as e:
+        raise click.UsageError(f"Could not load domains: {e}")
+
+
+def _unknown_category(category: str, kind: str, known: List[str]) -> click.UsageError:
+    return click.UsageError(
+        f"No {kind} found for category '{category}'. "
+        f"Available categories: {', '.join(known)}"
+    )
+
+
+def _check_output_file(output: Optional[str]) -> None:
+    """The file is written after the run, when a wrong path loses the results."""
+    if output and (Path(output).is_dir() or not Path(output).parent.is_dir()):
+        raise click.UsageError(
+            f"--output '{output}' must be a file in an existing folder."
+        )
+
+
 # =================== Benchmark command
 @dns.command()
 @click.option("--doh", is_flag=True, default=False, help="Use DNS-over-HTTPS.")
@@ -75,9 +125,24 @@ def dns() -> None:
 @click.option(
     "--formats", "-f", default="csv,excel,pdf", help="Output formats (csv,excel,pdf)"
 )
-@click.option("--timeout", default=5.0, help="Query timeout in seconds")
-@click.option("--max-concurrent", default=100, help="Maximum concurrent queries")
-@click.option("--retries", default=2, help="Number of retries for failed queries")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=5.0,
+    help="Query timeout in seconds",
+)
+@click.option(
+    "--max-concurrent",
+    type=click.IntRange(min=1),
+    default=100,
+    help="Maximum concurrent queries",
+)
+@click.option(
+    "--retries",
+    type=click.IntRange(min=0),
+    default=2,
+    help="Number of retries for failed queries",
+)
 @click.option(
     "--use-defaults", is_flag=True, help="Use default resolvers and sample domains"
 )
@@ -88,7 +153,13 @@ def dns() -> None:
 )
 @click.option("--error-breakdown", is_flag=True, help="Include error breakdown")
 @click.option("--json", "json_output", is_flag=True, help="Export results to JSON")
-@click.option("--iterations", "-i", default=1, help="Number of iterations")
+@click.option(
+    "--iterations",
+    "-i",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Number of iterations",
+)
 @click.option("--warmup", is_flag=True, help="Run warmup queries before benchmark")
 @click.option("--use-cache", is_flag=True, help="Allow cache usage across iterations")
 @click.option(
@@ -128,68 +199,44 @@ def benchmark(
 
     # Validate inputs
     if not use_defaults and (not resolvers or not domains):
-        click.echo(
-            error("Either provide --resolvers and --domains or use --use-defaults")
+        raise click.UsageError(
+            "Either provide --resolvers and --domains or use --use-defaults"
         )
-        return
 
-    # Parse record types
-    record_type_list = [rt.strip().upper() for rt in record_types.split(",")]
+    record_type_list = _parse_record_types(record_types)
 
     # Parse output formats
     output_formats = [fmt.strip().lower() for fmt in formats.split(",")]
     valid_formats = ["csv", "excel", "pdf"]
     for fmt in output_formats:
         if fmt not in valid_formats:
+            hint = " Use --json for JSON." if fmt == "json" else ""
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be one of: "
+                f"{', '.join(valid_formats)}.{hint}"
+            )
+
+    # Load resolvers
+    if use_defaults:
+        resolver_list = ResolverManager.get_default_resolvers()
+        if not quiet:
             click.echo(
-                error(
-                    f"Invalid format '{fmt}'. Must be one of: {', '.join(valid_formats)}"
-                )
+                success(f"Using default resolvers ({len(resolver_list)} resolvers)")
             )
-            return
+    else:
+        resolver_list = _load_resolvers(resolvers or "")
+        if not quiet:
+            click.echo(success(f"Loaded {len(resolver_list)} resolvers"))
 
-    output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Load resolvers with error handling
-    try:
-        if use_defaults:
-            resolver_list = ResolverManager.get_default_resolvers()
-            if not quiet:
-                click.echo(
-                    success(f"Using default resolvers ({len(resolver_list)} resolvers)")
-                )
-        else:
-            resolver_list = ResolverManager.parse_resolvers_input(
-                resolvers if resolvers else ""
-            )
-            if not quiet:
-                click.echo(success(f"Loaded {len(resolver_list)} resolvers"))
-    except FileNotFoundError as e:
-        click.echo(error(f"Resolver file not found: {e}"))
-        return
-    except Exception as e:
-        click.echo(error(f"Error loading resolvers: {e}"))
-        return
-
-    # Load domains with error handling
-    try:
-        if use_defaults:
-            domain_list = DomainManager.get_sample_domains()
-            if not quiet:
-                click.echo(
-                    success(f"Using sample domains ({len(domain_list)} domains)")
-                )
-        else:
-            domain_list = DomainManager.parse_domains_input(domains if domains else "")
-            if not quiet:
-                click.echo(success(f"Loaded {len(domain_list)} domains"))
-    except FileNotFoundError as e:
-        click.echo(error(f"Domain file not found: {e}"))
-        return
-    except Exception as e:
-        click.echo(error(f"Error loading domains: {e}"))
-        return
+    # Load domains
+    if use_defaults:
+        domain_list = DomainManager.get_sample_domains()
+        if not quiet:
+            click.echo(success(f"Using sample domains ({len(domain_list)} domains)"))
+    else:
+        domain_list = _load_domains(domains or "")
+        if not quiet:
+            click.echo(success(f"Loaded {len(domain_list)} domains"))
 
     try:
         protocol, doh_urls = _resolve_protocol_and_doh_urls(
@@ -200,6 +247,12 @@ def benchmark(
         )
     except click.UsageError:
         raise
+
+    output_path = Path(output)
+    try:
+        output_path.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise click.UsageError(f"Could not create the --output folder: {e}")
 
     # Only warn about DNSSEC-signed domains when using defaults — for custom
     # domain files we have no way to know which are signed without querying,
@@ -468,7 +521,13 @@ def benchmark(
     default=False,
     help="Fail queries where DNSSEC AD flag is not set.",
 )
-@click.option("--limit", "-n", default=10, help="Number of top resolvers to display")
+@click.option(
+    "--limit",
+    "-n",
+    type=click.IntRange(min=1),
+    default=10,
+    help="Number of top resolvers to display",
+)
 @click.option(
     "--metric",
     "-m",
@@ -483,8 +542,18 @@ def benchmark(
     default="A",
     help="DNS record types to query (comma-separated)",
 )
-@click.option("--timeout", default=5.0, help="Query timeout in seconds")
-@click.option("--max-concurrent", default=100, help="Maximum concurrent queries")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=5.0,
+    help="Query timeout in seconds",
+)
+@click.option(
+    "--max-concurrent",
+    type=click.IntRange(min=1),
+    default=100,
+    help="Maximum concurrent queries",
+)
 @click.option(
     "--category",
     "-c",
@@ -516,18 +585,20 @@ def top(
         dns-benchmark top --metric success --category privacy
         dns-benchmark top --limit 10 --output top_resolvers.json
     """
+    record_type_list = _parse_record_types(record_types)
+    _check_output_file(output)
+
     start_time = time.time()
     if not quiet:
         click.echo(info("🔍 Finding top DNS resolvers..."))
 
     # Get resolvers
-    if category:
+    if category is not None:
         all_resolvers = ResolverManager.get_resolvers_by_category(category)
         if not all_resolvers:
-            available = ", ".join(ResolverManager.get_categories())
-            click.echo(error(f"No resolvers found for category '{category}'."))
-            click.echo(info(f"Available categories: {available}"))
-            return
+            raise _unknown_category(
+                category, "resolvers", ResolverManager.get_categories()
+            )
         resolver_list = [{"name": r["name"], "ip": r["ip"]} for r in all_resolvers]
         if not quiet:
             click.echo(
@@ -542,17 +613,12 @@ def top(
             click.echo(success(f"Testing {len(resolver_list)} resolvers"))
 
     # Get domains — supports both file path and inline comma-separated list
-    if domains:
-        try:
-            domain_list = DomainManager.parse_domains_input(domains)
-        except Exception as e:
-            click.echo(error(f"Error loading domains: {e}"))
-            return
+    # "is not None": an empty value (an unset CI variable) is refused instead of
+    # measuring the sample domains.
+    if domains is not None:
+        domain_list = _load_domains(domains)
     else:
         domain_list = DomainManager.get_sample_domains()
-
-    # Parse record types
-    record_type_list = [rt.strip().upper() for rt in record_types.split(",")]
 
     # Resolve protocol and DoH URLs early — fail fast before any queries
     try:
@@ -804,9 +870,25 @@ def top(
     default="A",
     help="DNS record types to query (comma-separated)",
 )
-@click.option("--timeout", default=5.0, help="Query timeout in seconds")
-@click.option("--max-concurrent", default=100, help="Maximum concurrent queries")
-@click.option("--iterations", "-i", default=3, help="Number of test iterations")
+@click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=5.0,
+    help="Query timeout in seconds",
+)
+@click.option(
+    "--max-concurrent",
+    type=click.IntRange(min=1),
+    default=100,
+    help="Maximum concurrent queries",
+)
+@click.option(
+    "--iterations",
+    "-i",
+    type=click.IntRange(min=1),
+    default=3,
+    help="Number of test iterations",
+)
 @click.option("--output", "-o", help="Optional: save comparison to file")
 @click.option("--quiet", is_flag=True, help="Suppress progress output")
 @click.option("--show-details", is_flag=True, help="Show detailed per-domain breakdown")
@@ -834,6 +916,9 @@ def compare(
         dns-benchmark compare 1.1.1.1 8.8.8.8 9.9.9.9
         dns-benchmark compare "Cloudflare" "Google" --iterations 5
     """
+    record_type_list = _parse_record_types(record_types)
+    _check_output_file(output)
+
     if not quiet:
         click.echo(info(f"🔬 Comparing {len(resolvers)} DNS resolvers..."))
 
@@ -852,11 +937,14 @@ def compare(
             if "." in resolver_input or ":" in resolver_input:
                 resolver_list.append({"name": resolver_input, "ip": resolver_input})
             else:
-                click.echo(warning(f"Could not resolve '{resolver_input}' - skipping"))
+                # --- 0.6.3: it was skipped, and the others were compared.
+                raise click.UsageError(
+                    f"Unknown resolver '{resolver_input}'. Use an IP address or a "
+                    "name from `dns list-resolvers`."
+                )
 
     if len(resolver_list) < 2:
-        click.echo(error("Need at least 2 valid resolvers to compare"))
-        return
+        raise click.UsageError("Need at least 2 valid resolvers to compare")
 
     if not quiet:
         click.echo(
@@ -864,17 +952,12 @@ def compare(
         )
 
     # Get domains — supports both file path and inline comma-separated list
-    if domains:
-        try:
-            domain_list = DomainManager.parse_domains_input(domains)
-        except Exception as e:
-            click.echo(error(f"Error loading domains: {e}"))
-            return
+    # "is not None": an empty value (an unset CI variable) is refused instead of
+    # measuring the sample domains.
+    if domains is not None:
+        domain_list = _load_domains(domains)
     else:
         domain_list = DomainManager.get_sample_domains()
-
-    # Parse record types
-    record_type_list = [rt.strip().upper() for rt in record_types.split(",")]
 
     # Resolve protocol and DoH URLs early — fail fast before any queries
     try:
@@ -1106,11 +1189,13 @@ def compare(
 @click.option(
     "--interval",
     "-i",
+    type=click.IntRange(min=0),
     default=60,
     help="Monitoring interval in seconds (default: 60)",
 )
 @click.option(
     "--duration",
+    type=click.IntRange(min=0),
     default=0,
     help="Total monitoring duration in seconds (0 = indefinite)",
 )
@@ -1159,25 +1244,16 @@ def monitoring(
         resolver_list = ResolverManager.get_default_resolvers()
         click.echo(success(f"Monitoring {len(resolver_list)} default resolvers"))
     elif resolvers:
-        try:
-            resolver_list = ResolverManager.parse_resolvers_input(resolvers)
-            click.echo(success(f"Monitoring {len(resolver_list)} resolvers"))
-        except Exception as e:
-            click.echo(error(f"Error loading resolvers: {e}"))
-            return
+        resolver_list = _load_resolvers(resolvers)
+        click.echo(success(f"Monitoring {len(resolver_list)} resolvers"))
     else:
-        click.echo(error("Either provide --resolvers or use --use-defaults"))
-        return
+        raise click.UsageError("Either provide --resolvers or use --use-defaults")
 
     # Load domains
     if use_defaults:
         domain_list = DomainManager.get_sample_domains()[:5]
-    elif domains:
-        try:
-            domain_list = DomainManager.parse_domains_input(domains)
-        except Exception as e:
-            click.echo(error(f"Error loading domains: {e}"))
-            return
+    elif domains is not None:
+        domain_list = _load_domains(domains)
     else:
         domain_list = DomainManager.get_sample_domains()[:5]
 
@@ -1207,7 +1283,10 @@ def monitoring(
 
     log_file = None
     if output:
-        log_file = open(output, "a", encoding="utf-8")
+        try:
+            log_file = open(output, "a", encoding="utf-8")
+        except OSError as e:
+            raise click.UsageError(f"Cannot write --output: {e}")
         log_file.write(f"\n{'=' * 60}\n")
         log_file.write(
             f"Monitoring started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -1357,10 +1436,14 @@ def list_defaults() -> None:
 @click.option("--details", "-d", is_flag=True, help="Show detailed information")
 def list_resolvers(category: Optional[str], format: str, details: bool) -> None:
     """Show all available DNS resolvers with provider information"""
-    if category:
+    if category is not None:
         resolvers: List[Dict[str, Any]] = ResolverManager.get_resolvers_by_category(
             category
         )
+        if not resolvers:
+            raise _unknown_category(
+                category, "resolvers", ResolverManager.get_categories()
+            )
         status_msg = f"Showing resolvers in category: {category}"
     else:
         resolvers = ResolverManager.get_all_resolvers()
@@ -1467,11 +1550,15 @@ def list_resolvers(category: Optional[str], format: str, details: bool) -> None:
     default="table",
     help="Output format",
 )
-@click.option("--count", type=int, help="Limit number of domains shown")
+@click.option(
+    "--count", type=click.IntRange(min=1), help="Limit number of domains shown"
+)
 def list_domains(category: Optional[str], format: str, count: Optional[int]) -> None:
     """Show all available test domains with categories"""
-    if category:
+    if category is not None:
         domains: List[Dict[str, Any]] = DomainManager.get_domains_by_category(category)
+        if not domains:
+            raise _unknown_category(category, "domains", DomainManager.get_categories())
         status_msg = f"Showing domains in category: {category}"
     else:
         domains = DomainManager.get_all_domains()
@@ -1575,6 +1662,14 @@ def list_categories() -> None:
 @click.option("--output", "-o", help="Output file path")
 def generate_config(category: Optional[str], output: Optional[str]) -> None:
     """Generate a sample configuration file"""
+    # Many categories exist for resolvers or for domains only.
+    if category is not None and not (
+        ResolverManager.get_resolvers_by_category(category)
+        or DomainManager.get_domains_by_category(category)
+    ):
+        known = {*ResolverManager.get_categories(), *DomainManager.get_categories()}
+        raise _unknown_category(category, "resolvers or domains", sorted(known))
+
     config: Dict[str, Any] = {
         "name": f"DNS Benchmark Config - {category if category else 'All Categories'}",
         "resolvers": [],
@@ -1643,8 +1738,8 @@ settings:
             with open(output, "w", encoding="utf-8") as f:
                 f.write(config_yaml)
             click.echo(success(f"Configuration saved to: {output}"))
-        except Exception as e:
-            click.echo(error(f"Failed to save configuration: {e}"))
+        except OSError as e:
+            raise click.UsageError(f"Cannot write --output: {e}")
     else:
         click.echo(config_yaml)
 

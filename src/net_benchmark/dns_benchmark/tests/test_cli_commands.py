@@ -7,7 +7,7 @@ import pytest
 
 WAIT_INTERVAL = 2  # Seconds to wait between commands
 
-DATA_DIR = Path(__file__).parent / "sample_data"
+DATA_DIR = Path(__file__).parent.parent / "sample_data"
 RESOLVERS = DATA_DIR / "resolvers.json"
 DOMAINS = DATA_DIR / "domains.txt"
 
@@ -88,7 +88,7 @@ def temp_output_dir():
 def test_cli_command(cmd, temp_output_dir):
     """Run each CLI command and assert it completes successfully."""
     # Replace placeholder with actual temp directory
-    cmd = cmd.replace("{{outdir}}", str(temp_output_dir))
+    cmd = cmd.replace("{outdir}", str(temp_output_dir))
 
     result = subprocess.run(
         cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True

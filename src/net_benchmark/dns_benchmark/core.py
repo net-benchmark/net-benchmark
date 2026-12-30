@@ -1723,14 +1723,24 @@ class ResolverManager:
             raise ValueError("Resolver input cannot be empty")
 
         input_value = input_value.strip()
+        if not input_value:
+            raise ValueError("Resolver input cannot be empty")
 
-        # Check if it's a file path that exists
-        if _is_existing_file(input_value):
-            return ResolverManager.load_resolvers_from_file(input_value)
-
-        # Check if it contains comma (likely inline list)
-        if "," in input_value:
-            return ResolverManager.parse_resolver_string(input_value)
+        # --- 0.6.3: an empty list was returned for "," and for a file without
+        # resolvers. A run over it crashes or reports success, so no caller can
+        # use it.
+        # Check if it's a file path that exists, then if it contains a comma
+        # (likely inline list)
+        is_file = _is_existing_file(input_value)
+        if is_file or "," in input_value:
+            resolvers = (
+                ResolverManager.load_resolvers_from_file(input_value)
+                if is_file
+                else ResolverManager.parse_resolver_string(input_value)
+            )
+            if not resolvers:
+                raise ValueError(f"No resolvers found in {input_value!r}")
+            return resolvers
 
         # Check if it looks like a single IP address
         try:
@@ -1783,10 +1793,22 @@ class ResolverManager:
 
     @staticmethod
     def load_resolvers_from_file(file_path: str) -> List[Dict[str, str]]:
-        """Load resolvers from JSON file."""
+        """Load resolvers from JSON file.
+
+        --- 0.6.3: raises ValueError when the file does not have the expected
+        shape. A bad entry used to stop the run only once it had started.
+        """
         with open(file_path, "r", encoding="utf-8") as f:
-            data: Dict[str, Any] = json.load(f)
-        return cast(List[Dict[str, str]], data.get("resolvers", []))
+            data = json.load(f)
+        resolvers = data.get("resolvers", []) if isinstance(data, dict) else None
+        if not isinstance(resolvers, list):
+            raise ValueError(f'{file_path} must hold {{"resolvers": [...]}}')
+        for resolver in resolvers:
+            if not isinstance(resolver, dict) or not {"name", "ip"} <= resolver.keys():
+                raise ValueError(
+                    f"Resolver without 'name' and 'ip' in {file_path}: {resolver}"
+                )
+        return cast(List[Dict[str, str]], resolvers)
 
     @staticmethod
     def get_all_resolvers() -> List[Dict[str, Any]]:
@@ -2324,19 +2346,40 @@ class DomainManager:
 
         Raises:
             FileNotFoundError: If file path is invalid
+            ValueError: If the input holds no domain
         """
-        if not input_value:
+        if not input_value or not input_value.strip():
             raise ValueError("Domain input cannot be empty")
 
         input_value = input_value.strip()
 
-        # Check if it's a file path that exists
-        if _is_existing_file(input_value):
-            return DomainManager.load_domains_from_file(input_value)
+        # --- 0.6.3: an empty list was returned for "," and for a file holding
+        # only comments. A run over it crashes or reports success, so no caller
+        # can use it.
+        # Check if it's a file path that exists, then if it contains a comma
+        # (likely inline list)
+        is_file = _is_existing_file(input_value)
+        if is_file or "," in input_value:
+            domains = (
+                DomainManager.load_domains_from_file(input_value)
+                if is_file
+                else DomainManager.parse_domain_string(input_value)
+            )
+            if not domains:
+                raise ValueError(f"No domains found in {input_value!r}")
+            return domains
 
-        # Check if it contains comma (likely inline list)
-        if "," in input_value:
-            return DomainManager.parse_domain_string(input_value)
+        # --- 0.6.3: a missing "domains.txt" has a dot too, and was queried as a
+        # domain. None of these endings is a top-level domain.
+        if (
+            "/" in input_value
+            or "\\" in input_value
+            or Path(input_value).suffix.lower()
+            in (".txt", ".csv", ".json", ".list", ".conf", ".yaml", ".yml")
+        ):
+            raise FileNotFoundError(
+                f"{input_value!r} is neither an existing file nor a domain name"
+            )
 
         # Check if it looks like a single domain (has a dot)
         if "." in input_value:
@@ -2372,10 +2415,10 @@ class DomainManager:
     def load_domains_from_file(file_path: str) -> List[str]:
         """Load domains from text file (one per line)."""
         with open(file_path, "r", encoding="utf-8") as f:
-            domains = [
-                line.strip() for line in f if line.strip() and not line.startswith("#")
-            ]
-        return domains
+            # --- 0.6.3: stripped before the "#" test, so an indented comment is
+            # a comment and not a domain.
+            entries = (line.strip() for line in f)
+            return [e for e in entries if e and not e.startswith("#")]
 
     @staticmethod
     def get_all_domains() -> List[Dict[str, Any]]:

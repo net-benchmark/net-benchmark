@@ -314,7 +314,7 @@ def test_create_progress_bar():
 def test_cli_validate_inputs_missing_files():
     runner = CliRunner()
     result = runner.invoke(cli, ["dns", "benchmark", "--record-types", "A"])
-    assert result.exit_code == 0
+    assert result.exit_code == 2
     assert (
         "Either provide --resolvers and --domains or use --use-defaults"
         in result.output
@@ -327,7 +327,7 @@ def test_cli_invalid_format():
     result = runner.invoke(
         cli, ["dns", "benchmark", "--use-defaults", "--formats", "badfmt"]
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 2
     assert "Invalid format" in result.output
 
 
@@ -357,7 +357,8 @@ def test_cli_domain_file_not_found(monkeypatch):
             "missing.txt",
         ],
     )
-    assert "Domain file not found" in result.output
+    assert result.exit_code == 2
+    assert "Could not load domains: missing.txt" in result.output
 
 
 def test_cli_domain_generic_error(monkeypatch):
@@ -379,7 +380,8 @@ def test_cli_domain_generic_error(monkeypatch):
         cli,
         ["dns", "benchmark", "--resolvers", "resolvers.json", "--domains", "bad.txt"],
     )
-    assert "Error loading domains" in result.output
+    assert result.exit_code == 2
+    assert "Could not load domains: boom" in result.output
 
 
 def strip_ansi(text: str) -> str:
