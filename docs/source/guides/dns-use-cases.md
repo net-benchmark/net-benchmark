@@ -19,9 +19,10 @@ net-benchmark dns benchmark \
 
 ```bash
 # Test new DNS provider before switching
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers current-dns.json,new-dns.json \
-  --use-defaults \
+  --resolvers dns-providers.json \
+  --domains business-domains.txt \
   --dnssec-validate \
   --output migration-report/ \
   --formats csv,excel

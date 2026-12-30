@@ -151,6 +151,11 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
     return out or None
 
 
+# --- 0.6.3: the options that limit parallel requests and connections are
+# click.IntRange(min=1), a usage error (exit 2) below 1. No request can start with
+# a limit of 0: the command never ended, or a load test reported an empty run.
+
+
 # ── benchmark ─────────────────────────────────────────────────────────────────
 @http.command()
 @click.option(
@@ -260,6 +265,7 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
 )
 @click.option(
     "--max-concurrent",
+    type=click.IntRange(min=1),
     default=50,
     show_default=True,
     help="Maximum concurrent requests.",
@@ -302,7 +308,7 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
 # -------
 @click.option(
     "--max-connections",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Connection-pool size (default: --max-concurrent). Requests beyond "
     "this queue inside the pool and are reported as blocked_ms.",
@@ -1106,6 +1112,7 @@ def monitoring(
 )
 @click.option(
     "--max-concurrent",
+    type=click.IntRange(min=1),
     default=20,
     show_default=True,
     help="Maximum concurrent requests.",
@@ -1449,18 +1456,21 @@ def compare(
 )
 @click.option(
     "--max-concurrency",
+    type=click.IntRange(min=1),
     default=200,
     show_default=True,
     help="Max in-flight concurrent requests (throughput mode).",
 )
 @click.option(
     "--start-concurrency",
+    type=click.IntRange(min=1),
     default=10,
     show_default=True,
     help="Starting concurrency (ramp-up mode).",
 )
 @click.option(
     "--ramp-concurrency",
+    type=click.IntRange(min=1),
     default=200,
     show_default=True,
     help="Peak concurrency to ramp up to (ramp-up mode).",
@@ -1541,7 +1551,7 @@ def compare(
 # --- 0.5.2 ------------------------
 @click.option(
     "--max-connections",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Connection-pool size (default: --max-concurrent). Requests beyond "
     "this queue inside the pool and are reported as blocked_ms.",
@@ -1760,6 +1770,12 @@ def load_test(
 
     if mode_normalized == "sustained" and not rps:
         raise click.UsageError("--mode sustained requires --rps.")
+    # --- 0.6.3: the engine refuses it too, but as a crash with exit 1.
+    if mode_normalized == "ramp_up" and ramp_concurrency < start_concurrency:
+        raise click.UsageError(
+            f"--ramp-concurrency ({ramp_concurrency}) must be >= "
+            f"--start-concurrency ({start_concurrency})."
+        )
     # --- 0.5.2: validated before anything runs, like the thresholds above.
     if workers < 1:
         raise click.UsageError("--workers must be >= 1.")

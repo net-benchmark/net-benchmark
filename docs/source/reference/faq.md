@@ -22,7 +22,7 @@ Yes. Add it to a custom JSON file:
 { "resolvers": [{ "name": "My DNS", "ip": "192.168.1.1" }] }
 ```
 
-Then: `net-benchmark dns benchmark --resolvers my-resolvers.json --use-defaults`
+Then: `net-benchmark dns benchmark --resolvers my-resolvers.json --domains google.com,github.com`
 
 **What does `DNSSEC_FAILED` mean?**
 
