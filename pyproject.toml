@@ -94,6 +94,8 @@ dev = [
     "isort>=5.12,<10.0",
     "pytest-asyncio>=0.23,<2.0",
     "commitizen>=3.0,<5.0",
+    # Imported by scripts/licence_gate.py; packaging.licenses exists from 24.2.
+    "packaging>=24.2",
 ]
 
 [tool.setuptools.packages.find]
@@ -115,7 +117,7 @@ dns-benchmark = "net_benchmark.dns_benchmark.cli:cli"  # backward compat
 # -------------------
 
 [tool.mypy]
-files = ["src"]
+files = ["src", "scripts"]
 exclude = "tests/"
 ignore_missing_imports = true
 strict = true
@@ -136,8 +138,8 @@ combine_as_imports = true
 minversion = "6.0"
 addopts = "-ra -q"
 asyncio_mode = "auto"
-testpaths = ["src"]
-pythonpath = ["src"]
+testpaths = ["src", "scripts"]
+pythonpath = ["src", "scripts"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 python_classes = ["Test*"]

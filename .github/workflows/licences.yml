@@ -1,0 +1,40 @@
+name: Licence Gate
+
+# Fails when a dependency of the base install or of any extra declares a licence
+# that is not permitted. The rules are in scripts/licence_gate.py.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  licences:
+    runs-on: ubuntu-latest
+    strategy:
+      # pip picks different releases, with different licences, on each version.
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install what the script needs
+        run: |
+          python -m pip install --upgrade pip
+          pip install "packaging>=24.2"
+      - name: Write the SBOM and LICENCES.md, and check every licence
+        run: make licences
+      - name: Keep both files
+        # Also after a failure: LICENCES.md lists what was refused.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: licences-py${{ matrix.python-version }}
+          path: build/licences/
+          if-no-files-found: ignore

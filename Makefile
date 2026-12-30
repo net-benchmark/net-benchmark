@@ -1,7 +1,7 @@
 .PHONY: install install-dev install-pdf uninstall mypy black black-check isort isort-check flake8 cov test clean cli-test \
     docker-version docker-build docker-build-pdf docker-smoke \
     gpg-check release-patch release-minor release-major release-tag release-tag-dry \
-    release-check release-flow release-clean release-build release-info release-status cz-commit cz-changelog cz-bump
+    release-check release-flow release-clean release-build release-info release-status cz-commit cz-changelog cz-bump licences
  
 PIP=pip
 
@@ -39,7 +39,7 @@ black-check:
 	black --check .
 
 flake8:
-	flake8 src
+	flake8 src scripts
 cov:
 	coverage erase
 	coverage run --source=src -m pytest -vv -s
@@ -55,6 +55,11 @@ clean:
 cli-test:
     # Run only the CLI smoke tests marked with @pytest.mark.cli
 	pytest -vv -s -m cli tests/test_cli_commands.py
+
+# 📜 CycloneDX SBOM and LICENCES.md in build/licences; fails on a licence that is
+# not permitted. Resolves in its own clean environment.
+licences:
+	python scripts/licence_gate.py
 
 # 🔑 GPG sanity check
 gpg-check:
