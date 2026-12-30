@@ -182,7 +182,7 @@ fingerprinting, and more. Full documentation: [SSL Check guide](https://net-benc
 | csv | `--formats csv` | raw results + summary |
 | excel | `--formats excel` | charts, dnssec sheet, colour coding |
 | pdf | `--formats pdf` | requires `pip install net-benchmark[pdf]` |
-| json | `--formats json` | full payload including protocol stats; per-worker summaries and latency histogram on merged runs |
+| json | `--json` | full payload including protocol stats; per-worker summaries and latency histogram on merged runs |
 
 ---
 
