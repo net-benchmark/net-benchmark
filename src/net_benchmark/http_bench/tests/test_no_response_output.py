@@ -135,6 +135,30 @@ def test_threshold_still_fails_without_a_response(tmp_path, threshold):
     assert_no_nan(result.output)
 
 
+# http compare
+def test_compare_json_with_one_dead_target(tmp_path):
+    output_file = tmp_path / "compare.json"
+    with (
+        patch(
+            f"{HTTP}.cli.HTTPBenchmarkEngine.run_benchmark",
+            return_value=[dead(), request(LIVE)],
+        ),
+        patch(f"{HTTP}.cli.HTTPBenchmarkEngine.close", AsyncMock()),
+    ):
+        result = CliRunner().invoke(
+            cli, ["http", "compare", DEAD, LIVE, "--output", str(output_file)]
+        )
+    assert result.exit_code == 0, result.output
+    assert_no_nan(result.output)
+    assert f"Fastest: {LIVE} (20.0 ms)" in result.output
+
+    rows = strict_json(output_file.read_text(encoding="utf-8"))["comparison"]
+    assert {row["target"]: row["avg_latency_ms"] for row in rows} == {
+        DEAD: None,
+        LIVE: 20.0,
+    }
+
+
 # http load-test
 def summarize(results, **kwargs):
     return _summarize(

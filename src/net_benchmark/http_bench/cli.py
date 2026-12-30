@@ -53,7 +53,7 @@ from net_benchmark.http_bench.load_test_exporters import (
     LoadTestPDFExporter,
     export_latency_histograms,
 )
-from net_benchmark.utils.helpers import create_progress_bar, format_latency
+from net_benchmark.utils.helpers import create_progress_bar, format_latency, to_json
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -1362,7 +1362,7 @@ def compare(
                     ],
                 }
                 with open(output_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
+                    f.write(to_json(data))
             elif ext == ".csv":
                 HTTPCSVExporter.export_summary_statistics(analyzer, str(output_path))
             else:  # .txt
