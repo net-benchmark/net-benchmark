@@ -1,8 +1,25 @@
+import ipaddress
 from typing import Dict, List, Optional, Tuple, cast
 
 import click
 
 from net_benchmark.dns_benchmark.core import QueryProtocol, ResolverManager
+
+
+def _require_ip_resolvers(resolvers: List[Dict[str, str]]) -> None:
+    """--- 0.6.3: plain DNS is sent to an IP address (or to a DoH URL). A
+    mistyped resolver name was accepted and every query to it failed."""
+    for resolver in resolvers:
+        address = str(resolver["ip"])
+        if address.startswith("https://"):
+            continue
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            raise click.UsageError(
+                f"Unknown resolver '{address}'. Use an IP address or a name from "
+                "`dns list-resolvers`."
+            )
 
 
 def _resolve_protocol_and_doh_urls(
@@ -19,7 +36,12 @@ def _resolve_protocol_and_doh_urls(
     if doh and dot:
         raise click.UsageError("--doh and --dot are mutually exclusive.")
 
+    # --- 0.6.3: it was ignored, and the run measured plain DNS or DoT instead.
+    if doh_url and not doh:
+        raise click.UsageError("--doh-url requires --doh.")
+
     if not doh and not dot:
+        _require_ip_resolvers(resolvers)
         return QueryProtocol.PLAIN, {}
 
     if dot:
