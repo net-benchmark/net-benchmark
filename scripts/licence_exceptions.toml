@@ -1,0 +1,12 @@
+# Exceptions to the licence gate (scripts/licence_gate.py). Empty is the goal.
+#
+# Every entry is a decision by the maintainer and needs all four fields:
+#
+#   [[exception]]
+#   package = "example"
+#   licence = "Dual License"      # exactly the "licence:" line the gate prints
+#   reason = "Why this package is acceptable."
+#   evidence = "https://...  where that can be verified"
+#
+# An entry applies only while the package declares exactly that licence. When the
+# declaration changes, the gate fails again and the package is reviewed again.
