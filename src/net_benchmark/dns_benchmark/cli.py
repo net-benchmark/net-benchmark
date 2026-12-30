@@ -332,8 +332,8 @@ def benchmark(
             summary_lines = [
                 f"Total queries: {overall_stats['total_queries']}",
                 f"Successful: {overall_stats['successful_queries']} ({overall_stats['overall_success_rate']:.2f}%)",
-                f"Average latency: {overall_stats['overall_avg_latency']:.2f} ms",
-                f"Median latency: {overall_stats['overall_median_latency']:.2f} ms",
+                f"Average latency: {format_latency(overall_stats['overall_avg_latency'])}",
+                f"Median latency: {format_latency(overall_stats['overall_median_latency'])}",
                 f"Fastest resolver: {overall_stats['fastest_resolver']}",
                 f"Slowest resolver: {overall_stats['slowest_resolver']}",
                 f"Protocol: {protocol.value.upper()}",

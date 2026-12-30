@@ -860,8 +860,8 @@ class PDFExporter:
                 <h2>Executive Summary</h2>
                 <p><strong>Total queries:</strong> {overall_stats['total_queries']}</p>
                 <p><strong>Successful:</strong> {overall_stats['successful_queries']} ({overall_stats['overall_success_rate']:.1f}%)</p>
-                <p><strong>Average latency:</strong> {overall_stats['overall_avg_latency']:.1f} ms</p>
-                <p><strong>Median latency:</strong> {overall_stats['overall_median_latency']:.1f} ms</p>
+                <p><strong>Average latency:</strong> {format_latency(overall_stats['overall_avg_latency'], decimals=1)}</p>
+                <p><strong>Median latency:</strong> {format_latency(overall_stats['overall_median_latency'], decimals=1)}</p>
                 <p><strong>Resolvers tested:</strong> {overall_stats['resolver_count']}</p>
                 <p><strong>Domains tested:</strong> {overall_stats['domain_count']}</p>
                 <p><strong>Fastest resolver:</strong> {overall_stats['fastest_resolver']}</p>
