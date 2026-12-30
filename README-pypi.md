@@ -64,7 +64,7 @@ net-benchmark dns monitoring --use-defaults --interval 30
 | `--doh-url` | comma-separated urls, one per resolver | — |
 | `--dot` | dns-over-tls | `false` |
 | `--dnssec-validate` | fail if ad flag absent | `false` |
-| `--formats` | csv, excel, pdf, json | `csv,excel,pdf` |
+| `--formats` | csv, excel, pdf | `csv,excel,pdf` |
 
 full documentation: [DNS Benchmark guide](https://net-benchmark.readthedocs.io/en/latest/guides/dns-benchmark.html)
 

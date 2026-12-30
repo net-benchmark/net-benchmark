@@ -185,12 +185,6 @@ net-benchmark http monitoring \
   --alert-latency 500 \
   --alert-failure-rate 5 \
   --output ./monitoring_logs
-
-# Monitor behind a proxy
-net-benchmark http monitoring \
-  --targets https://internal-api.example.com \
-  --proxy http://proxy:8080 \
-  --interval 60
 ```
 
 ---
