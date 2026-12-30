@@ -528,6 +528,7 @@ class TestBenchmark:
 
 BENCH = ["benchmark", "--targets", "https://example.com"]
 COMPARE = ["compare", "https://a.com", "https://b.com"]
+LOAD_TEST = ["load-test", "--targets", "https://example.com"]
 
 
 @pytest.fixture
@@ -628,6 +629,54 @@ class TestUsageErrors:
         self, runner, engine_run, usage_dir, command, args, message
     ):
         self._assert_refused(runner, engine_run, usage_dir, command + args, message)
+
+    # --- 0.6.3: most of these never ended.
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    @pytest.mark.parametrize(
+        "command, option",
+        [
+            (BENCH, "--max-concurrent"),
+            (BENCH, "--max-connections"),
+            (COMPARE, "--max-concurrent"),
+            (LOAD_TEST, "--max-concurrency"),
+            (LOAD_TEST, "--max-connections"),
+            (LOAD_TEST, "--start-concurrency"),
+            (LOAD_TEST, "--ramp-concurrency"),
+        ],
+    )
+    def test_concurrency_limits_below_1(
+        self,
+        runner,
+        engine_run,
+        mock_load_test_components,
+        usage_dir,
+        command,
+        option,
+        value,
+    ):
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            [*command, option, value],
+            f"Invalid value for '{option}'",
+        )
+        mock_load_test_components.assert_not_called()
+
+    def test_ramp_below_start_concurrency(
+        self, runner, engine_run, mock_load_test_components, usage_dir
+    ):
+        """5 is below the default --start-concurrency. Other modes ignore both."""
+        args = [*LOAD_TEST, "--ramp-concurrency", "5"]
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            [*args, "--mode", "ramp-up"],
+            "--ramp-concurrency (5) must be >= --start-concurrency (10).",
+        )
+        mock_load_test_components.assert_not_called()
+        assert runner.invoke(http, [*args, "--duration", "1"]).exit_code == 0
 
     def test_compare_does_not_count_a_blank_target(self, runner, engine_run, usage_dir):
         self._assert_refused(
