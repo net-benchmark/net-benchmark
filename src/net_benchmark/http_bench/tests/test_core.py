@@ -61,6 +61,22 @@ class TestTargetManager:
         with pytest.raises(ValueError):
             TargetManager.parse_targets_input("")
 
+    # --- 0.6.3: these returned an empty list, or [""] for the blank string.
+    @pytest.mark.parametrize("value", [",", " , ", " "])
+    def test_input_without_target_raises(self, value):
+        with pytest.raises(ValueError, match="No targets found"):
+            TargetManager.parse_targets_input(value)
+
+    def test_file_without_target_raises(self, tmp_path):
+        f = tmp_path / "targets.txt"
+        f.write_text("# comment\n\n   \n  # indented comment\n")
+        with pytest.raises(ValueError, match="No targets found"):
+            TargetManager.parse_targets_input(str(f))
+
+    @pytest.mark.parametrize("value", ["example.com", " example.com ", "example.com,"])
+    def test_parse_bare_domain(self, value):
+        assert TargetManager.parse_targets_input(value).targets == ["example.com"]
+
 
 class TestHTTPResult:
     def test_to_dict(self):
