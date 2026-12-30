@@ -53,7 +53,7 @@ from net_benchmark.http_bench.load_test_exporters import (
     LoadTestPDFExporter,
     export_latency_histograms,
 )
-from net_benchmark.utils.helpers import create_progress_bar
+from net_benchmark.utils.helpers import create_progress_bar, format_latency
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -1920,8 +1920,8 @@ def load_test(
                             f"  [{_label}] t={iv.window_index:>3}s "
                             f"req={st.total_requests:>5} "
                             f"ok={st.success_rate:5.1f}% "
-                            f"avg={st.avg_latency:7.1f}ms "
-                            f"p95={st.p95_latency:7.1f}ms "
+                            f"avg={format_latency(st.avg_latency, width=9, unit='ms', decimals=1)} "
+                            f"p95={format_latency(st.p95_latency, width=9, unit='ms', decimals=1)} "
                             f"wait={st.avg_waiting_ms:7.1f}ms "
                             f"blocked={st.avg_blocked_ms:6.1f}ms"
                         )
@@ -1974,9 +1974,9 @@ def load_test(
                 if summary.target_rps:
                     summary_lines.append(f"Target RPS:       {summary.target_rps:.1f}")
                 summary_lines += [
-                    f"Median latency:   {summary.stats.median_latency:.1f} ms",
-                    f"P95 latency:      {summary.stats.p95_latency:.1f} ms",
-                    f"P99 latency:      {summary.stats.p99_latency:.1f} ms",
+                    f"Median latency:   {format_latency(summary.stats.median_latency, decimals=1)}",
+                    f"P95 latency:      {format_latency(summary.stats.p95_latency, decimals=1)}",
+                    f"P99 latency:      {format_latency(summary.stats.p99_latency, decimals=1)}",
                 ]
                 # --- 0.5.2: phase split. p95_latency above includes connection
                 # setup on whichever requests happened to open a connection,

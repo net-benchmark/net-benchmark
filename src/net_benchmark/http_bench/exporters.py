@@ -2,7 +2,6 @@
 
 import base64
 import csv
-import json
 import os
 import tempfile
 from datetime import datetime
@@ -29,6 +28,7 @@ from net_benchmark.exporters.base import (
 )
 from net_benchmark.http_bench.analysis import HTTPAnalyzer
 from net_benchmark.http_bench.core import SECURITY_HEADERS, HTTPResult
+from net_benchmark.utils.helpers import to_json
 
 # ---------------------------------------------------------------------------
 # JSON bundle
@@ -90,7 +90,7 @@ class HTTPExportBundle:
             "raw_results": [r.to_dict() for r in results],
         }
         with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, default=str)
+            f.write(to_json(payload, default=str))
 
 
 # ---------------------------------------------------------------------------
