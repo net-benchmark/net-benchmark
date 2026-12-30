@@ -821,20 +821,20 @@ class TargetManager:
 
     @classmethod
     def parse_targets_input(cls, input_value: Optional[str]) -> "TargetManager":
+        """Read targets from a URL, a comma-separated list or a text file.
+
+        Raises FileNotFoundError when the input looks like a path and no such
+        file exists, and ValueError when it holds no target.
+        """
         if not input_value:
             raise ValueError("Target input cannot be empty")
 
         input_value = input_value.strip()
 
-        # Explicit URL with scheme → definitely not a file
-        if input_value.startswith(("http://", "https://")):
-            if "," in input_value:
-                return cls(cls._parse_inline(input_value))
-            return cls([input_value])
-
-        # Heuristic: if it contains a path separator or a common text‑file extension,
-        # treat it as a file path.  Otherwise it's probably an inline URL.
-        likely_file = (
+        # Explicit URL with scheme → definitely not a file. Otherwise, a path
+        # separator or a common text‑file extension means a file path, and
+        # anything else is an inline list or a single URL (could be a bare domain).
+        likely_file = not input_value.startswith(("http://", "https://")) and (
             "/" in input_value
             or "\\" in input_value
             or Path(input_value).suffix
@@ -845,19 +845,24 @@ class TargetManager:
             path = Path(input_value)
             if not path.exists() or not path.is_file():
                 raise FileNotFoundError(f"Target file not found: {input_value}")
-            return cls(cls._load_from_file(str(path)))
+            targets = cls._load_from_file(str(path))
+        else:
+            targets = cls._parse_inline(input_value)
 
-        # Inline list or single URL (could be a bare domain)
-        if "," in input_value:
-            return cls(cls._parse_inline(input_value))
-        return cls([input_value])
+        # --- 0.6.3: an empty list was returned for "," and for a file holding
+        # only comments, and [""] for a blank string. A run over no targets
+        # crashes or passes every threshold, so no caller can use it.
+        if not targets:
+            raise ValueError(f"No targets found in {input_value!r}")
+        return cls(targets)
 
     @staticmethod
     def _load_from_file(file_path: str) -> List[str]:
         with open(file_path, encoding="utf-8") as f:
-            return [
-                line.strip() for line in f if line.strip() and not line.startswith("#")
-            ]
+            # --- 0.6.3: stripped before the "#" test, so an indented comment is
+            # a comment and not a target.
+            entries = (line.strip() for line in f)
+            return [e for e in entries if e and not e.startswith("#")]
 
     @staticmethod
     def _parse_inline(targets_str: str) -> List[str]:

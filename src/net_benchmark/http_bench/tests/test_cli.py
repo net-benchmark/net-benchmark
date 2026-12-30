@@ -239,7 +239,7 @@ def make_summary(
 class TestBenchmark:
     def test_missing_targets(self, runner):
         result = runner.invoke(http, ["benchmark"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Provide --targets" in result.output
 
     def test_use_defaults(self, runner, mock_run_benchmark):
@@ -259,12 +259,12 @@ class TestBenchmark:
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--formats", "xml"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid format" in result.output
 
     def test_file_not_found(self, runner):
         result = runner.invoke(http, ["benchmark", "--targets", "nonexistent.txt"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Target file not found" in result.output
 
     def test_inline_targets(self, runner, mock_run_benchmark):
@@ -322,14 +322,14 @@ class TestBenchmark:
                 "payload.json",
             ],
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Provide either --body or --body-file" in result.output
 
     def test_body_file_not_found(self, runner):
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--body-file", "missing.json"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Cannot read body file" in result.output
 
     def test_basic_auth(self, runner, mock_run_benchmark):
@@ -350,21 +350,21 @@ class TestBenchmark:
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--auth", "digest:user:pass"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Unknown auth type" in result.output
 
     def test_invalid_basic_auth_format(self, runner):
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--auth", "basic:user"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid basic auth format" in result.output
 
     def test_invalid_bearer_auth_format(self, runner):
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--auth", "bearer"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid bearer auth format" in result.output
 
     def test_cookies(self, runner, mock_run_benchmark):
@@ -386,7 +386,7 @@ class TestBenchmark:
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--cookie", "invalid"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid cookie" in result.output
 
     def test_user_agent(self, runner, mock_run_benchmark):
@@ -445,21 +445,21 @@ class TestBenchmark:
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--assert", "bad_assertion"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid assertion" in result.output
 
     def test_unknown_assertion_type(self, runner):
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--assert", "unknown=value"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Unknown assertion type" in result.output
 
     def test_max_latency_non_numeric(self, runner):
         result = runner.invoke(
             http, ["benchmark", "--use-defaults", "--assert", "max_latency=abc"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "max_latency must be a number" in result.output
 
     def test_json_export(self, runner, mock_run_benchmark):
@@ -523,6 +523,141 @@ class TestBenchmark:
 
 
 # ---------------------------------------------------------------------------
+# usage errors: exit 2, no request sent, nothing written
+# ---------------------------------------------------------------------------
+
+BENCH = ["benchmark", "--targets", "https://example.com"]
+COMPARE = ["compare", "https://a.com", "https://b.com"]
+
+
+@pytest.fixture
+def usage_dir(tmp_path, monkeypatch):
+    """An own working directory with the input files the cases below name."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "comments.txt").write_text(
+        "# staging\n\n   \n  # indented\n", encoding="utf-8"
+    )
+    (tmp_path / "body.txt").write_text("payload", encoding="utf-8")
+    return tmp_path
+
+
+@pytest.fixture
+def engine_run(monkeypatch):
+    """Stands in for every request; a usage error must never reach it."""
+    run = AsyncMock(side_effect=AssertionError("a request was about to be sent"))
+    monkeypatch.setattr(
+        "net_benchmark.http_bench.cli.HTTPBenchmarkEngine.run_benchmark", run
+    )
+    return run
+
+
+# --- 0.6.3: these printed the error and exited 0, crashed with exit 1, or ran
+# anyway, so a misconfigured CI gate passed or failed for the wrong reason.
+class TestUsageErrors:
+    @staticmethod
+    def _assert_refused(runner, engine_run, folder, args, message):
+        before = sorted(p.name for p in folder.iterdir())
+        result = runner.invoke(http, args)
+        assert result.exit_code == 2, result.output
+        assert f"Error: {message}" in result.output
+        engine_run.assert_not_called()
+        assert sorted(p.name for p in folder.iterdir()) == before
+
+    @pytest.mark.parametrize("command", ["benchmark", "top", "monitoring"])
+    @pytest.mark.parametrize("targets", ["comments.txt", ",", " , ", " "])
+    def test_no_target_in_input(self, runner, engine_run, usage_dir, command, targets):
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            [command, "--targets", targets],
+            "Could not load targets: No targets found",
+        )
+
+    @pytest.mark.parametrize("command", ["benchmark", "top", "monitoring"])
+    def test_missing_targets_file(self, runner, engine_run, usage_dir, command):
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            [command, "--targets", "missing.txt"],
+            "Could not load targets: Target file not found: missing.txt",
+        )
+
+    @pytest.mark.parametrize(
+        "args, message",
+        [
+            (["--formats", "json"], "Invalid format 'json'"),
+            (["--assert", "status"], "Invalid assertion 'status'"),
+            (["--assert", "body_contains="], "Invalid assertion 'body_contains='"),
+            (["--assert", "status=abc"], "status must be a whole number"),
+            (
+                ["--assert", "response_size_min=1k"],
+                "response_size_min must be a whole number",
+            ),
+            (
+                ["--assert", "response_size_max=1k"],
+                "response_size_max must be a whole number",
+            ),
+            (["--assert", "header_value=X-Cache"], "header_value assertion requires"),
+            (["--threshold", "p95_latenci<500"], "unknown metric 'p95_latenci'"),
+            (["--threshold", "p95_latency"], "invalid threshold"),
+            (["--expected-status", "2xx"], "invalid status code '2xx'"),
+        ],
+    )
+    def test_benchmark_options(self, runner, engine_run, usage_dir, args, message):
+        self._assert_refused(runner, engine_run, usage_dir, BENCH + args, message)
+
+    @pytest.mark.parametrize("command", [BENCH, COMPARE], ids=["benchmark", "compare"])
+    @pytest.mark.parametrize(
+        "args, message",
+        [
+            (["--auth", ""], "Unknown auth type ''"),
+            (["--auth", "bearer:"], "Invalid bearer auth format"),
+            (["--cookie", "=value"], "Invalid cookie '=value'"),
+            (["--body-file", ""], "Cannot read body file"),
+            (
+                ["--body", "", "--body-file", "body.txt"],
+                "Provide either --body or --body-file, not both.",
+            ),
+        ],
+    )
+    def test_shared_request_options(
+        self, runner, engine_run, usage_dir, command, args, message
+    ):
+        self._assert_refused(runner, engine_run, usage_dir, command + args, message)
+
+    def test_compare_does_not_count_a_blank_target(self, runner, engine_run, usage_dir):
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            ["compare", "https://a.com", ""],
+            "Need at least 2 targets to compare.",
+        )
+
+    def test_merge_load_test_unknown_format(self, runner, engine_run, usage_dir):
+        self._assert_refused(
+            runner,
+            engine_run,
+            usage_dir,
+            ["merge-load-test", "body.txt", "--formats", "xml"],
+            "Invalid format 'xml'. Must be csv, excel, pdf, or json.",
+        )
+
+    def test_failed_assertion_still_exits_0(self, runner, usage_dir, monkeypatch):
+        failed = make_success_result()
+        failed.assertion_results = {"status_code": False}
+        monkeypatch.setattr(
+            "net_benchmark.http_bench.cli.HTTPBenchmarkEngine.run_benchmark",
+            AsyncMock(return_value=[failed]),
+        )
+        args = ["--assert", "status=500", "--threshold", "success_rate>=99"]
+        result = runner.invoke(http, BENCH + ["--formats", "csv", *args])
+        assert result.exit_code == 0, result.output
+
+
+# ---------------------------------------------------------------------------
 # monitoring command
 # ---------------------------------------------------------------------------
 
@@ -530,7 +665,7 @@ class TestBenchmark:
 class TestMonitoring:
     def test_missing_targets(self, runner):
         result = runner.invoke(http, ["monitoring"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Provide --targets" in result.output
 
     def test_use_defaults_one_cycle(self, runner, monkeypatch):
@@ -568,8 +703,8 @@ class TestMonitoring:
 
     def test_invalid_targets_file(self, runner):
         result = runner.invoke(http, ["monitoring", "--targets", "nonexistent.txt"])
-        assert result.exit_code == 0
-        assert "Error loading targets" in result.output
+        assert result.exit_code == 2
+        assert "Could not load targets" in result.output
 
     def test_with_alerts(self, runner, monkeypatch):
         async def mock_run(
@@ -612,7 +747,7 @@ class TestMonitoring:
 class TestTop:
     def test_missing_targets(self, runner):
         result = runner.invoke(http, ["top"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Provide --targets" in result.output
 
     def test_use_defaults(self, runner, monkeypatch):
@@ -659,8 +794,8 @@ class TestTop:
 
     def test_file_not_found(self, runner):
         result = runner.invoke(http, ["top", "--targets", "nonexistent.txt"])
-        assert result.exit_code == 0
-        assert "Error loading targets" in result.output
+        assert result.exit_code == 2
+        assert "Could not load targets" in result.output
 
     def test_metric_ttfb(self, runner, monkeypatch):
         async def mock_run(self, *args, **kwargs):
@@ -710,7 +845,7 @@ class TestTop:
 class TestCompare:
     def test_need_at_least_two_targets(self, runner):
         result = runner.invoke(http, ["compare", "https://a.com"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Need at least 2 targets" in result.output
 
     def test_basic_comparison(self, runner, monkeypatch):
@@ -843,7 +978,7 @@ class TestCompare:
         result = runner.invoke(
             http, ["compare", "a.com", "b.com", "--body-file", "nonexistent.json"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Cannot read body file" in result.output
 
     def test_body_content_type_auto_json(self, runner, monkeypatch):
@@ -908,13 +1043,13 @@ class TestCompare:
         result = runner.invoke(
             http, ["compare", "a.com", "b.com", "--auth", "basic:user"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid basic auth format" in result.output
 
     def test_auth_bearer_invalid(self, runner):
         """Cover invalid bearer auth format."""
         result = runner.invoke(http, ["compare", "a.com", "b.com", "--auth", "bearer"])
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid bearer auth format" in result.output
 
     def test_auth_unknown_type(self, runner):
@@ -922,7 +1057,7 @@ class TestCompare:
         result = runner.invoke(
             http, ["compare", "a.com", "b.com", "--auth", "digest:user:pass"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Unknown auth type" in result.output
 
     def test_cookie_invalid(self, runner):
@@ -930,7 +1065,7 @@ class TestCompare:
         result = runner.invoke(
             http, ["compare", "a.com", "b.com", "--cookie", "badcookie"]
         )
-        assert result.exit_code == 0
+        assert result.exit_code == 2
         assert "Invalid cookie" in result.output
 
     def test_export_txt(self, runner, monkeypatch, tmp_path):
