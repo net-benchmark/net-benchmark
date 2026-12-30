@@ -393,6 +393,10 @@ def benchmark(
                 f"Invalid format '{fmt}'. Must be csv, excel, or pdf.{hint}"
             )
 
+    # --- 0.6.3: a run without requests has nothing to report and crashed.
+    if iterations < 1:
+        raise click.UsageError("--iterations must be >= 1.")
+
     # --- 0.6.3: parsed before the run, as in `load-test`. A mistyped metric name
     # used to be reported only after every request had been sent.
     parsed_thresholds = _parse_thresholds(thresholds)
@@ -1163,6 +1167,10 @@ def compare(
     if len(target_list) < 2:
         raise click.UsageError("Need at least 2 targets to compare.")
 
+    # --- 0.6.3: see `benchmark`.
+    if iterations < 1:
+        raise click.UsageError("--iterations must be >= 1.")
+
     # Parse extra headers
     extra_headers: Dict[str, str] = {}
     if headers:
@@ -1742,13 +1750,6 @@ def load_test(
         )
     except Exception as e:
         raise click.UsageError(f"Could not load targets: {e}")
-
-    # --- 0.5.1: normalize each target the same way `compare` does, so bare
-    # hostnames work without forcing the person to type https://.
-    target_list = [
-        t if t.startswith(("http://", "https://")) else "https://" + t
-        for t in (t.strip() for t in target_list)
-    ]
 
     # 0.5.2 — parse these BEFORE running anything. A malformed --threshold or
     # --expected-status should fail immediately, not after a 60-second run.

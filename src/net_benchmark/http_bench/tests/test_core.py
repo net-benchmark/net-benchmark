@@ -75,7 +75,36 @@ class TestTargetManager:
 
     @pytest.mark.parametrize("value", ["example.com", " example.com ", "example.com,"])
     def test_parse_bare_domain(self, value):
-        assert TargetManager.parse_targets_input(value).targets == ["example.com"]
+        mgr = TargetManager.parse_targets_input(value)
+        assert mgr.targets == ["https://example.com"]
+
+    # --- 0.6.3: the slashes of a later entry made the whole list a file path.
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("a.com,https://b.com", ["https://a.com", "https://b.com"]),
+            ("https://b.com,a.com", ["https://b.com", "https://a.com"]),
+            (
+                "a.com/health, http://b.com/x",
+                ["https://a.com/health", "http://b.com/x"],
+            ),
+            ("a.com,https://a.com", ["https://a.com"]),
+            ("HTTPS://a.com,b.com", ["HTTPS://a.com", "https://b.com"]),
+            ("a.com:8443,b.com", ["https://a.com:8443", "https://b.com"]),
+        ],
+    )
+    def test_parse_mixed_list(self, value, expected):
+        assert TargetManager.parse_targets_input(value).targets == expected
+
+    def test_long_list_is_not_a_file_name(self):
+        value = ",".join(f"https://host{i}.example.com/health" for i in range(300))
+        assert len(TargetManager.parse_targets_input("a.com," + value).targets) == 301
+
+    def test_file_with_a_comma_in_its_name(self, tmp_path):
+        f = tmp_path / "eu,us.txt"
+        f.write_text("a.com\nhttp://b.com\n")
+        mgr = TargetManager.parse_targets_input(str(f))
+        assert mgr.targets == ["https://a.com", "http://b.com"]
 
 
 class TestHTTPResult:
