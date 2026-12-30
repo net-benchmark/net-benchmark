@@ -612,6 +612,8 @@ class TestUsageErrors:
     @pytest.mark.parametrize(
         "args, message",
         [
+            (["--iterations", "0"], "--iterations must be >= 1."),
+            (["--iterations", "-1"], "--iterations must be >= 1."),
             (["--auth", ""], "Unknown auth type ''"),
             (["--auth", "bearer:"], "Invalid bearer auth format"),
             (["--cookie", "=value"], "Invalid cookie '=value'"),
@@ -635,6 +637,19 @@ class TestUsageErrors:
             ["compare", "https://a.com", ""],
             "Need at least 2 targets to compare.",
         )
+
+    @pytest.mark.parametrize("command", ["benchmark", "top", "monitoring"])
+    def test_mixed_list_reaches_the_engine(
+        self, runner, usage_dir, monkeypatch, command
+    ):
+        run = AsyncMock(side_effect=KeyboardInterrupt)
+        monkeypatch.setattr(
+            "net_benchmark.http_bench.cli.HTTPBenchmarkEngine.run_benchmark", run
+        )
+        runner.invoke(http, [command, "--targets", "a.com,https://b.com"])
+        call = run.await_args
+        targets = call.kwargs.get("targets") or call.args[0]
+        assert targets == ["https://a.com", "https://b.com"]
 
     def test_merge_load_test_unknown_format(self, runner, engine_run, usage_dir):
         self._assert_refused(

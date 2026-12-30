@@ -33,7 +33,7 @@ net-benchmark dns monitoring --use-defaults --dot \
   --alert-latency 150 --output monitor.log
 
 # 立即找到最快的 HTTP 端点
-net-benchmark http top --limit 5
+net-benchmark http top --use-defaults --limit 5
 
 # 并排比较两个 API
 net-benchmark http compare api.example.com api2.example.com --iterations 3 --show-details

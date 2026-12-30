@@ -97,7 +97,7 @@ net-benchmark http monitoring --use-defaults --interval 30
 | `--iterations` | requests per target | `1` |
 | `--no-http2` | force http/1.1 | `false` |
 | `--no-verify-ssl` | skip tls verification | `false` |
-| `--formats` | csv, excel, pdf, json | `csv,excel,pdf` |
+| `--formats` | csv, excel, pdf (json: use `--json`) | `csv,excel,pdf` |
 
 full documentation: [HTTP Benchmark guide](https://net-benchmark.readthedocs.io/en/latest/guides/http-benchmark.html)
 
