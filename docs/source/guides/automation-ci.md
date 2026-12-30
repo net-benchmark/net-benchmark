@@ -69,8 +69,8 @@ jobs:
         run: |
           net-benchmark http benchmark \
             --targets "https://api.prod.example.com/health,https://web.prod.example.com" \
-            --assert status=200 \
-            --assert max_latency=1000 \
+            --threshold "success_rate>=99" \
+            --threshold "p95_latency<1000" \
             --formats csv \
             --quiet
 
@@ -115,7 +115,7 @@ jobs:
 # Hourly HTTP health check
 0 * * * * /usr/local/bin/net-benchmark http benchmark \
   --targets targets.txt \
-  --assert status=200 --assert max_latency=1000 \
+  --threshold "success_rate>=99" --threshold "p95_latency<1000" \
   --formats csv --quiet \
   --output /var/reports/http/$(date +\%Y\%m\%d_\%H)
 ```

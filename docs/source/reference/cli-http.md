@@ -43,13 +43,13 @@ net-benchmark http [OPTIONS] COMMAND [ARGS]...
 | `--read-timeout` | FLOAT | — | Read timeout (seconds) |
 | `--write-timeout` | FLOAT | — | Write timeout (seconds) |
 | `--timeout` | FLOAT | `10.0` | Overall timeout (seconds) |
-| `--retries` | INT | `1` | Retry count on failure |
+| `--retries` | INT | `2` | Retry count on failure |
 | `--max-concurrent` | INT | `50` | Max concurrent async requests |
 | `--iterations, -i` | INT | `1` | Number of benchmark passes |
 | `--warmup` | flag | off | Full warmup before timing |
 | `--warmup-fast` | flag | off | Lightweight warmup (HEAD per target) |
 | `--assert` | TEXT | — | Assertion (repeatable, see below) |
-| `--formats` | TEXT | `csv` | `csv`, `excel`, `pdf` (comma-separated) |
+| `--formats` | TEXT | `csv,excel,pdf` | `csv`, `excel`, `pdf` (comma-separated) |
 | `--json` | flag | off | Write structured JSON bundle |
 | `--include-charts` | flag | off | Embed charts in PDF / Excel |
 | `--output, -o` | PATH | `./benchmark_results` | Output directory |
@@ -76,9 +76,8 @@ net-benchmark http [OPTIONS] COMMAND [ARGS]...
 |---|---|---|---|
 | `--use-defaults` | flag | off | Use built-in targets |
 | `--targets` | TEXT | — | Targets |
-| `--limit, -n` | INT | `10` | Number of targets to display |
+| `--limit, -n` | INT | `5` | Number of targets to display |
 | `--metric` | TEXT | `latency` | `latency`, `ttfb`, or `success` |
-| `--iterations, -i` | INT | `1` | Number of passes |
 
 ---
 
@@ -105,5 +104,4 @@ net-benchmark http [OPTIONS] COMMAND [ARGS]...
 | `--duration` | INT | `0` | Total duration in seconds (0 = run forever) |
 | `--alert-latency` | FLOAT | — | Alert if mean latency exceeds this (ms) |
 | `--alert-failure-rate` | FLOAT | — | Alert if failure rate exceeds this (%) |
-| `--proxy` | TEXT | — | Proxy URL |
 | `--output` | PATH | — | Log file path |
