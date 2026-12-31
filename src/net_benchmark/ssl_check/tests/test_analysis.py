@@ -418,7 +418,7 @@ class TestMetricsWithoutData:
                 {"weak_key_rate"},
             ),
             ({"signature_hash": None}, {"weak_signature_rate"}),
-            ({"self_signed": None}, {"self_signed_rate"}),
+            ({"self_issued": True, "self_signed": None}, {"self_signed_rate"}),
             (
                 {"lifetime": None},
                 {

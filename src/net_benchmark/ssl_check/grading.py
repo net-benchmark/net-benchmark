@@ -672,6 +672,27 @@ def grade_certificate(result: "SSLResult") -> GradeResult:
     return grade_result
 
 
+def _offers_forward_secrecy(result: "SSLResult", inputs: GradeInputs) -> bool:
+    """--- 0.6.3: is any suite or group with an ephemeral key exchange accepted?"""
+    from net_benchmark.ssl_check.core import detect_forward_secrecy
+    from net_benchmark.ssl_check.handshake import TLSVersion
+
+    if any(normalize_version(v) == "TLS1.3" for v in inputs.protocol_versions):
+        return True
+    if any(
+        detect_forward_secrecy(TLSVersion.TLSV1_2, name) for name in inputs.cipher_names
+    ):
+        return True
+    # Without --enumerate-protocol the TLS 1.2 suites are not known by name.
+    deep = result.deep_introspection
+    if deep is None:
+        return False
+    if deep.named_groups is not None and deep.named_groups.groups:
+        return True
+    dh = deep.dh_params
+    return dh is not None and bool(dh.classic_dhe_key_size or dh.rfc7919_groups)
+
+
 def _apply_caps(
     grade: Grade, result: "SSLResult", inputs: GradeInputs
 ) -> Tuple[Grade, List[str]]:
@@ -751,7 +772,9 @@ def _apply_caps(
             cap_to(Grade.C, "3DES/64-bit-block cipher usable with TLS 1.1+ (2009n)")
         if vulns.drown:
             cap_to(Grade.F, "vulnerable to DROWN (2016)")
-        if vulns.non_forward_secret:
+        # --- 0.6.3: this flag says that some suite lacks forward secrecy. The
+        # rule is about a server without any suite that has it.
+        if vulns.non_forward_secret and not _offers_forward_secrecy(result, inputs):
             cap_to(Grade.B, "no forward secrecy support (2009p)")
 
     if (

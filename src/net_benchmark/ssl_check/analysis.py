@@ -53,6 +53,7 @@ from net_benchmark.http_bench.analysis import (
     thresholds_passed,
 )
 from net_benchmark.ssl_check.certificate import (
+    CertificateInfo,
     ExpiryAlert,
     HostnameMatch,
     KeyType,
@@ -386,6 +387,11 @@ def _missing_metric_reason(metric: str, stats: HostStats) -> str:
     """
     if stats.measured_checks <= 0:
         return f"{metric} was not measured: no handshake with this target completed"
+    if metric == "deprecated_tls_rate":
+        return (
+            f"{metric} was not measured: whether the server accepts TLS 1.0 or 1.1 "
+            "could not be determined, see deprecated_tls_error in the JSON export"
+        )
     if stats.percentiles_refused and metric in _PERCENTILE_METRICS:
         return f"{metric} was withheld: fewer handshake samples than --min-samples"
     return f"{metric} was not measured: this target gave no data for it"
@@ -516,7 +522,7 @@ class SSLAnalyzer:
                         else None
                     ),
                     "tls_deprecated": (
-                        result.tls_version_deprecated if version_known else None
+                        self._deprecated_tls(result) if version_known else None
                     ),
                     "forward_secrecy": result.forward_secrecy,
                     "resumption_supported": result.resumption_supported,
@@ -546,7 +552,9 @@ class SSLAnalyzer:
                         else None
                     ),
                     "self_signed": (
-                        certificate.self_signed if certificate is not None else None
+                        self._self_signed(certificate)
+                        if certificate is not None
+                        else None
                     ),
                     "must_staple": (
                         certificate.revocation.must_staple
@@ -576,6 +584,29 @@ class SSLAnalyzer:
         return pd.DataFrame(rows)
 
     # -- helpers ----------------------------------------------------------
+
+    @staticmethod
+    def _deprecated_tls(result: SSLResult) -> Optional[bool]:
+        """--- 0.6.3: does the server accept TLS 1.0 or 1.1? A handshake
+        negotiates the newest shared version, so `tls_version_deprecated` alone
+        is False for a server that still has them enabled.
+
+        Without a check of the older versions, the negotiated version is all that
+        is known. None if there was one and it was inconclusive.
+        """
+        if result.tls_version_deprecated:
+            return True
+        if result.deprecated_tls_supported is not None:
+            return result.deprecated_tls_supported
+        return None if result.deprecated_tls_error is not None else False
+
+    @staticmethod
+    def _self_signed(certificate: CertificateInfo) -> Optional[bool]:
+        """--- 0.6.3: `self_signed` is None unless the certificate names itself
+        as its issuer, since only then is the signature verified. One that names
+        another issuer is not self-signed: that is an answer, not missing data.
+        """
+        return certificate.self_signed if certificate.self_issued else False
 
     # --- 0.6.3: NaN when there is no data, as in the DNS and HTTP analyzers. 0.0
     # reads as a measurement: no weak keys, or a handshake that took no time.
@@ -853,6 +884,13 @@ class SSLAnalyzer:
         cert_days = measured["cert_expiry_days"].dropna()
         histogram = self._merged_histogram(self.results)
 
+        # --- 0.6.3: None when no target had anything to assess. "0 expired" reads
+        # as a clean result, and the screen already says N/A.
+        def _found(series: "pd.Series[Any]") -> Optional[int]:
+            return int(series.eq(True).sum()) if series.notna().any() else None
+
+        hostname_checked = measured[measured["hostname_checked"].astype(bool)]
+
         return {
             "total_checks": int(len(self.df)),
             "measured_checks": int(measured_mask.sum()),
@@ -860,14 +898,11 @@ class SSLAnalyzer:
             "compliant_checks": int(self.df[evaluated_mask]["compliant"].sum()),
             "targets": int(self.df["target"].nunique()),
             "hosts": int(self.df["host"].nunique()),
-            "deprecated_tls_targets": int(measured["tls_deprecated"].eq(True).sum()),
-            "weak_key_targets": int(measured["weak_key"].eq(True).sum()),
-            "expired_targets": int(measured["cert_expired"].eq(True).sum()),
-            "hostname_mismatch_targets": int(
-                (
-                    measured["hostname_checked"].astype(bool)
-                    & ~measured["hostname_ok"].astype(bool)
-                ).sum()
+            "deprecated_tls_targets": _found(measured["tls_deprecated"]),
+            "weak_key_targets": _found(measured["weak_key"]),
+            "expired_targets": _found(measured["cert_expired"]),
+            "hostname_mismatch_targets": _found(
+                ~hostname_checked["hostname_ok"].astype(bool)
             ),
             "cert_expiry_days_min": (int(cert_days.min()) if len(cert_days) else None),
             "certificates_observed": int(len(cert_days)),

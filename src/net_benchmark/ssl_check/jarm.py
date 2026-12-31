@@ -39,22 +39,16 @@ Concurrency
 -------------
 `pyjarm` ships native asyncio support (`Scanner.scan_async`) — no executor
 bridging needed here, unlike the CryptoLyzer-backed probes in
-`deep_introspection.py`. One known, benign quirk observed directly and
-worth recording rather than chasing: `pyjarm` races `concurrency=2`
-parallel connection attempts internally and does not always clean up the
-losing attempt, which can surface as a harmless
-`RuntimeWarning: coroutine 'Connection.jarm_connect' was never awaited`
-during garbage collection. Confirmed this doesn't affect result
-correctness (fingerprints are deterministic and repeatable across runs)
-before deciding not to work around third-party internals for a cosmetic
-warning.
+`deep_introspection.py`. `_scan` uses pyjarm's packet builder, parser and
+hash, not its `scan_async`; see its docstring for why.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 DEFAULT_JARM_TIMEOUT = 20.0
 
@@ -88,13 +82,75 @@ class JarmResult:
         }
 
 
+async def _exchange(address: str, port: int, hello: bytes) -> bytes:
+    """--- 0.6.3: send one ClientHello and return the start of the answer.
+
+    pyjarm's own version leaves the connection open when it is cancelled, which
+    is what a timeout does.
+    """
+    reader, writer = await asyncio.open_connection(address, port)
+    try:
+        writer.write(hello)
+        await writer.drain()
+        return await reader.read(1484)  # pyjarm's own limit
+    finally:
+        writer.close()
+
+
+async def _scan(host: str, address: str, port: int, timeout: float) -> str:
+    """--- 0.6.3: what `Scanner.scan_async` does, with three differences.
+
+    - It connects to `address` and keeps `host` for SNI, for --resolve.
+    - It connects directly. pyjarm reads HTTPS_PROXY, ignores NO_PROXY, and would
+      be the only check here to go through a proxy.
+    - It raises when a probe could not be sent or got no answer. pyjarm logs a
+      traceback and returns the all-zero fingerprint, which is also the result
+      for a server that answers without TLS.
+
+    Two probes at a time, as in pyjarm. A reset connection is an answer.
+    """
+    from jarm.constants import FAILED_PACKET
+    from jarm.hashing.hashing import Hasher
+    from jarm.scanner.scanner import Scanner
+
+    packets = Scanner._generate_packets(dest_host=host, dest_port=port)
+    answers: List[str] = []
+    for start in range(0, len(packets), 2):
+        pair = packets[start : start + 2]
+        outcomes = await asyncio.gather(
+            *(
+                asyncio.wait_for(_exchange(address, port, hello), timeout)
+                for _, hello in pair
+            ),
+            return_exceptions=True,
+        )
+        for packet, outcome in zip(pair, outcomes):
+            if isinstance(outcome, (ConnectionResetError, BrokenPipeError)):
+                answers.append(FAILED_PACKET)
+            elif isinstance(outcome, asyncio.TimeoutError):
+                raise TimeoutError(f"no answer within {timeout:g} s")
+            elif isinstance(outcome, BaseException):
+                raise outcome
+            else:
+                answers.append(Scanner._parse_server_hello(outcome, packet))
+    return str(Hasher.jarm(",".join(answers)))
+
+
 async def probe_jarm(
-    host: str, port: int, *, timeout: float = DEFAULT_JARM_TIMEOUT
+    host: str,
+    port: int,
+    *,
+    timeout: float = DEFAULT_JARM_TIMEOUT,
+    address: Optional[str] = None,
 ) -> JarmResult:
     """Compute a JARM fingerprint for `host:port`. A JARM of all zeros
     (`"00000...0"`) is itself a meaningful, valid result — it means the
-    target did not respond to any of the ten probe ClientHellos as a TLS
-    server would — so it is returned as-is, not treated as a failure.
+    target answered none of the ten probe ClientHellos as a TLS server
+    would — so it is returned as-is, not treated as a failure.
+
+    --- 0.6.3: a target that could not be reached, or did not answer in time, has
+    no fingerprint and an `error`. `address` is an IP to connect to instead of
+    looking `host` up.
     """
     result = JarmResult(attempted=True)
     result.availability = jarm_availability()
@@ -106,12 +162,7 @@ async def probe_jarm(
         return result
 
     try:
-        from jarm.scanner.scanner import Scanner
-
-        fingerprint, _host, _port = await Scanner.scan_async(
-            host, port, timeout=int(timeout)
-        )
-        result.fingerprint = fingerprint
+        result.fingerprint = await _scan(host, address or host, port, timeout)
     except Exception as exc:  # noqa: BLE001 — third-party scanner, arbitrary targets
         result.error = f"{type(exc).__name__}: {exc}"
     return result

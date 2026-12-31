@@ -242,6 +242,17 @@ class EnumerationResult:
             return None
         return min(strengths, key=_STRENGTH_ORDER.index)
 
+    def deprecated_tls_support(self) -> Tuple[Optional[bool], Optional[str]]:
+        """--- 0.6.3: (supported, error) for TLS 1.0 and 1.1 together. None
+        when neither was accepted and at least one could not be tested."""
+        legacy = [v for v in self.versions if v.version in _LEGACY_VERSIONS]
+        if any(v.supported for v in legacy):
+            return True, None
+        untested = [v for v in legacy if v.supported is None]
+        if untested or not legacy:
+            return None, untested[0].error if untested else "not tested"
+        return False, None
+
     def to_dict(self) -> Dict[str, Any]:
         weakest = self.weakest_supported_cipher_strength
         return {
@@ -291,6 +302,44 @@ def _verdict(
     ):
         return None, f"not tested: {error}"
     return False, error
+
+
+def legacy_probe_config(base_config: ProbeConfig) -> ProbeConfig:
+    """--- 0.6.3: `base_config`, also offering TLS 1.0 and 1.1.
+
+    Both need OpenSSL security level 0: their handshakes are signed with SHA-1.
+    The caller's own cipher string is kept, with its level if it sets one.
+    """
+    ciphers = base_config.cipher_string
+    if ciphers is None:
+        ciphers = _LEGACY_VERSION_CIPHERS
+    elif "@SECLEVEL" not in ciphers.upper():
+        ciphers = f"{ciphers}:@SECLEVEL=0"
+    return replace(base_config, min_version=ssl.TLSVersion.TLSv1, cipher_string=ciphers)
+
+
+async def probe_deprecated_tls(
+    host: str,
+    port: int,
+    *,
+    starttls: Optional[StartTLSProtocol] = None,
+    base_config: Optional[ProbeConfig] = None,
+) -> Tuple[Optional[bool], Optional[str]]:
+    """--- 0.6.3: does the server accept TLS 1.0 or 1.1? One handshake that
+    offers only these two. Returns (supported, error), None as in `_verdict`.
+    """
+    config = replace(
+        base_config or ProbeConfig(),
+        min_version=ssl.TLSVersion.TLSv1,
+        max_version=ssl.TLSVersion.TLSv1_1,
+        cipher_string=_LEGACY_VERSION_CIPHERS,
+    )
+    try:
+        handshake = await probe_tls(host, port, starttls=starttls, config=config)
+    except (ssl.SSLError, ValueError) as exc:
+        return None, f"not tested: {exc}"
+    supported, error = _verdict(handshake, _LOCAL_REFUSALS)
+    return supported, error if supported is None else None
 
 
 async def enumerate_protocol(
@@ -518,5 +567,7 @@ __all__ = [
     "rate_cipher_strength",
     "local_tls12_and_below_ciphers",
     "enumerate_protocol",
+    "legacy_probe_config",
+    "probe_deprecated_tls",
     "detect_cipher_preference",
 ]
