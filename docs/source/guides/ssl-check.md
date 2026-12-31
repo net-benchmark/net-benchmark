@@ -233,11 +233,11 @@ checking what a renewal deadline will look like, or what expires by the end
 of the quarter:
 
 ```bash
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 ```
 
-Accepts an ISO 8601 date (`2026-09-01`) or datetime
-(`2026-09-01T00:00:00Z`). The date is fixed once for the whole run, so every
+Accepts an ISO 8601 date (`2027-03-15`) or datetime
+(`2027-03-15T00:00:00Z`). The date is fixed once for the whole run, so every
 target in a multi-target scan is judged against the same instant.
 
 ## Thresholds and CI gating

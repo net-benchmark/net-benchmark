@@ -2191,7 +2191,7 @@ net-benchmark ssl check --targets mail.example.com --all-ports \
 net-benchmark ssl check --targets mail.example.com:2525 --starttls smtp
 
 # 下一次季度续期时会出现什么问题？
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 
 # CI 门槛：任何证书过期或使用弃用 TLS 版本的目标都会使构建失败
 net-benchmark ssl check --targets ./targets.txt \

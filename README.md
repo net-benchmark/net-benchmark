@@ -2237,7 +2237,7 @@ net-benchmark ssl check --targets mail.example.com --all-ports \
 net-benchmark ssl check --targets mail.example.com:2525 --starttls smtp
 
 # What breaks at the next quarterly renewal?
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 
 # CI gate: fail the build on any expiring or deprecated-TLS target
 net-benchmark ssl check --targets ./targets.txt \

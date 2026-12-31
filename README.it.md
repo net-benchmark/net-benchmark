@@ -2236,7 +2236,7 @@ net-benchmark ssl check --targets mail.example.com --all-ports \
 net-benchmark ssl check --targets mail.example.com:2525 --starttls smtp
 
 # Cosa si romperà al prossimo rinnovo trimestrale?
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 
 # Soglia CI: fallisce la build su qualunque target in scadenza o con TLS obsoleto
 net-benchmark ssl check --targets ./targets.txt \
