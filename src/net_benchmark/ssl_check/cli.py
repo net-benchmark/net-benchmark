@@ -53,7 +53,7 @@ from net_benchmark.ssl_check.handshake import StartTLSProtocol, TLSVersion
 from net_benchmark.ssl_check.topology import (
     detect_virtual_hosting as compute_virtual_hosting_groups,
 )
-from net_benchmark.utils.helpers import create_progress_bar
+from net_benchmark.utils.helpers import create_progress_bar, reject_with_defaults
 from net_benchmark.utils.messages import error, info, success, summary_box, warning
 
 # ── SSL command group ───────────────────────────────────────────────────────
@@ -804,6 +804,7 @@ def check(
     # a clean run that found nothing wrong. Given this tool is run mostly in
     # CI/CD, a config typo silently reporting success is worse than a script
     # that has to handle a nonzero exit it wasn't expecting.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 

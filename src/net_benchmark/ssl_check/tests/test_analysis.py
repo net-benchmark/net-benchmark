@@ -9,9 +9,13 @@ that reason.
 
 from __future__ import annotations
 
-from typing import Callable, Coroutine, List, Tuple
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Dict, List, Tuple
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 
 from net_benchmark.http_bench.analysis import LatencyHistogram
 from net_benchmark.ssl_check.analysis import (
@@ -23,6 +27,15 @@ from net_benchmark.ssl_check.analysis import (
     ssl_metric_names,
     thresholds_passed,
 )
+from net_benchmark.ssl_check.certificate import (
+    CertificateInfo,
+    HostnameMatch,
+    KeyType,
+    LifetimeAudit,
+    LifetimeVerdict,
+    PublicKeyInfo,
+    parse_certificate,
+)
 from net_benchmark.ssl_check.core import (
     PolicyConfig,
     SSLCheckEngine,
@@ -30,8 +43,13 @@ from net_benchmark.ssl_check.core import (
     SSLTarget,
     evaluate_policy,
 )
+from net_benchmark.ssl_check.handshake import (
+    HandshakeStatus,
+    StartTLSProtocol,
+    TLSVersion,
+)
 
-from .conftest import TLSServerHandle
+from .conftest import TLSServerHandle, make_cert, make_key
 
 TLSServerFactory = Callable[..., Coroutine[None, None, TLSServerHandle]]
 
@@ -268,3 +286,201 @@ class TestThresholdVacuousPass:
         )
         # A withheld p95 defaulting to 0.0 would pass this trivially.
         assert thresholds_passed(results) is False
+
+
+# --- 0.6.3: a metric without data is left out of the thresholds
+ALWAYS_DEFINED = {
+    "total_checks",
+    "measured_checks",
+    "successful_checks",
+    "success_rate",
+    "failure_rate",
+}
+
+
+def _result(measured: bool = True, **fields: Any) -> SSLResult:
+    """A result with every rate assessed, unless `fields` says otherwise."""
+    now = datetime.now(timezone.utc)
+    base: Dict[str, Any] = {
+        "host": "a.test",
+        "port": 443,
+        "starttls": StartTLSProtocol.NONE,
+        "status": HandshakeStatus.OK if measured else HandshakeStatus.TCP_REFUSED,
+        "start_time": 0.0,
+        "end_time": 0.1,
+        "measured": measured,
+    }
+    if measured:
+        base.update(
+            handshake_ms=12.0,
+            dns_ms=1.0,
+            tcp_connect_ms=2.0,
+            starttls_ms=3.0,
+            tls_version=TLSVersion.TLSV1_3,
+            forward_secrecy=True,
+            hostname_match=HostnameMatch.MATCH,
+            certificate=CertificateInfo(
+                subject_dn="CN=a.test",
+                issuer_dn="CN=CA",
+                serial_number="01",
+                version="v3",
+                signature_hash="sha256",
+                public_key=PublicKeyInfo(key_type=KeyType.ECDSA, key_size=256),
+                lifetime=LifetimeAudit(
+                    not_before=now - timedelta(days=10),
+                    not_after=now + timedelta(days=80),
+                    lifetime_days=90,
+                    days_remaining=80,
+                    verdict=LifetimeVerdict.COMPLIANT,
+                ),
+                self_signed=False,
+            ),
+        )
+    base.update(fields)
+    return SSLResult(**base)
+
+
+def _namespace(*results: SSLResult) -> Dict[str, float]:
+    stats = SSLAnalyzer(list(results)).get_target_statistics()
+    assert len(stats) == 1
+    return build_ssl_metric_namespace(stats[0])
+
+
+def _certificate(**fields: Any) -> CertificateInfo:
+    certificate = _result().certificate
+    assert certificate is not None
+    return replace(certificate, **fields)
+
+
+class TestMetricsWithoutData:
+    def test_unreachable_target_keeps_only_counts_and_outcome_rates(self) -> None:
+        """Compared as a whole set, so a new metric cannot be forgotten."""
+        assert set(_namespace(_result(measured=False))) == ALWAYS_DEFINED
+
+    @pytest.mark.parametrize("metric", sorted(ssl_metric_names() - ALWAYS_DEFINED))
+    @pytest.mark.parametrize("comparison", ["==0", "<=100", ">=0"])
+    def test_no_gate_passes_for_an_unreachable_target(
+        self, metric: str, comparison: str
+    ) -> None:
+        threshold = parse_threshold(f"{metric}{comparison}")
+        analyzer = SSLAnalyzer([_result(measured=False)])
+        (outcome,) = analyzer.get_thresholds_report([threshold])["a.test:443"]
+        assert outcome.passed is False
+        assert outcome.error == (
+            f"{metric} was not measured: no handshake with this target completed"
+        )
+
+    def test_nothing_is_dropped_when_everything_was_assessed(self) -> None:
+        missing = ssl_metric_names() - set(_namespace(_result()))
+        # Both need an option or an interpreter this result did not have.
+        assert missing == {"resumption_rate", "avg_chain_bytes"}
+
+    @pytest.mark.parametrize(
+        "fields, dropped",
+        [
+            ({"starttls_ms": None}, {"avg_starttls_ms"}),
+            ({"forward_secrecy": None}, {"forward_secrecy_rate"}),
+            (
+                {"hostname_match": HostnameMatch.NOT_CHECKED},
+                {"hostname_match_rate"},
+            ),
+            (
+                {"tls_version": TLSVersion.UNKNOWN},
+                {"tls13_rate", "deprecated_tls_rate"},
+            ),
+            (
+                {"certificate": None},
+                {
+                    "cert_expiry_days",
+                    "weak_key_rate",
+                    "weak_signature_rate",
+                    "self_signed_rate",
+                    "expired_rate",
+                    "must_staple_rate",
+                    "revocation_source_rate",
+                    "lifetime_compliant_rate",
+                    "lifetime_fails_next_renewal_rate",
+                },
+            ),
+        ],
+    )
+    def test_measured_target_drops_only_what_it_lacks(
+        self, fields: Dict[str, Any], dropped: set[str]
+    ) -> None:
+        full = set(_namespace(_result()))
+        assert full - set(_namespace(_result(**fields))) == dropped
+
+    @pytest.mark.parametrize(
+        "fields, dropped",
+        [
+            (
+                {"public_key": PublicKeyInfo(key_type=KeyType.UNKNOWN)},
+                {"weak_key_rate"},
+            ),
+            ({"signature_hash": None}, {"weak_signature_rate"}),
+            ({"self_signed": None}, {"self_signed_rate"}),
+            (
+                {"lifetime": None},
+                {
+                    "cert_expiry_days",
+                    "expired_rate",
+                    "lifetime_compliant_rate",
+                    "lifetime_fails_next_renewal_rate",
+                },
+            ),
+        ],
+    )
+    def test_verdict_not_reached_is_not_a_clean_result(
+        self, fields: Dict[str, Any], dropped: set[str]
+    ) -> None:
+        full = set(_namespace(_result()))
+        partial = _namespace(_result(certificate=_certificate(**fields)))
+        assert full - set(partial) == dropped
+
+    def test_certificate_older_than_the_lifetime_schedule(self) -> None:
+        """It has no cap to be compliant with, but its expiry is known."""
+        lifetime = _certificate().lifetime
+        assert lifetime is not None
+        old = replace(lifetime, verdict=LifetimeVerdict.UNKNOWN, expired=True)
+        namespace = _namespace(_result(certificate=_certificate(lifetime=old)))
+        assert "lifetime_fails_next_renewal_rate" not in namespace
+        assert namespace["expired_rate"] == 100.0
+
+    def test_ed25519_signature_counts_as_assessed(self, tmp_path: Path) -> None:
+        """It has no separate hash, which must not read as unknown."""
+        _, _, x509_certificate = make_cert(tmp_path, key=make_key("ed25519"))
+        der = x509_certificate.public_bytes(serialization.Encoding.DER)
+        certificate = parse_certificate(der)
+        assert certificate.signature_hash is None
+        namespace = _namespace(_result(certificate=certificate))
+        assert namespace["weak_signature_rate"] == 0.0
+
+    def test_rate_counts_only_the_assessed_rows(self) -> None:
+        weak = PublicKeyInfo(key_type=KeyType.RSA, key_size=1024, weak=True)
+        namespace = _namespace(
+            _result(certificate=_certificate(public_key=weak)),
+            _result(measured=False),
+            _result(certificate=None),
+        )
+        assert namespace["weak_key_rate"] == 100.0
+
+    def test_withheld_percentile_names_min_samples(self) -> None:
+        analyzer = SSLAnalyzer([_result(handshake_samples_refused=True)])
+        threshold = parse_threshold("p95_latency<500")
+        (outcome,) = analyzer.get_thresholds_report([threshold])["a.test:443"]
+        assert outcome.passed is False
+        assert outcome.error is not None and "--min-samples" in outcome.error
+
+    def test_overall_counts_with_mixed_results(self) -> None:
+        """Verdicts that were not reached are counted in no category."""
+        weak = PublicKeyInfo(key_type=KeyType.RSA, key_size=1024, weak=True)
+        overall = SSLAnalyzer(
+            [
+                _result(certificate=_certificate(public_key=weak)),
+                _result(host="b.test", certificate=None),
+                _result(host="c.test", measured=False),
+            ]
+        ).get_overall_statistics()
+        assert overall["weak_key_targets"] == 1
+        assert overall["expired_targets"] == 0
+        assert overall["deprecated_tls_targets"] == 0

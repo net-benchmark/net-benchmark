@@ -25,7 +25,12 @@ from net_benchmark.dns_benchmark.exporters import (
     ExportBundle,
     PDFExporter,
 )
-from net_benchmark.utils.helpers import create_progress_bar, format_latency, to_json
+from net_benchmark.utils.helpers import (
+    create_progress_bar,
+    format_latency,
+    reject_with_defaults,
+    to_json,
+)
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -198,6 +203,7 @@ def benchmark(
     """Run DNS benchmark test."""
 
     # Validate inputs
+    reject_with_defaults(use_defaults, resolvers=resolvers, domains=domains)
     if not use_defaults and (not resolvers or not domains):
         raise click.UsageError(
             "Either provide --resolvers and --domains or use --use-defaults"
@@ -1236,6 +1242,8 @@ def monitoring(
         dns-benchmark monitoring --interval 30 --duration 3600
         dns-benchmark monitoring --alert-latency 150 --output monitor.log
     """
+    reject_with_defaults(use_defaults, resolvers=resolvers, domains=domains)
+
     click.echo(info("🔄 Starting DNS monitoring..."))
     click.echo(warning("Press Ctrl+C to stop monitoring\n"))
 

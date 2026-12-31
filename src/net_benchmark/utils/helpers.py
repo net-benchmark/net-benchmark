@@ -2,6 +2,7 @@ import json
 import math
 from typing import Any, Callable, Optional
 
+import click
 from tqdm import tqdm
 
 from net_benchmark.utils.messages import info
@@ -11,6 +12,21 @@ def create_progress_bar(total: int, desc: str) -> Any:
     return tqdm(
         total=total, desc=info(desc), bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}"
     )
+
+
+def reject_with_defaults(use_defaults: bool, **options: Optional[str]) -> None:
+    """--- 0.6.3: refuse --use-defaults together with an option it would override.
+
+    ``options`` maps each option name, without the dashes, to its value. An empty
+    value counts as given: `--targets "$LIST" --use-defaults` with an unset
+    variable must not check the built-in list and report a pass.
+    """
+    given = [f"--{name}" for name, value in options.items() if value is not None]
+    if use_defaults and given:
+        raise click.UsageError(
+            f"{' and '.join(given)} cannot be used with --use-defaults: the "
+            "built-in list would be used instead. Give one or the other."
+        )
 
 
 def format_latency(

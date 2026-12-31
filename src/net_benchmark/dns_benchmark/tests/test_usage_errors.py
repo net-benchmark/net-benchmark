@@ -135,6 +135,27 @@ def test_other_mistakes(refused, args, message):
     refused(args, message)
 
 
+@pytest.mark.parametrize("command", ["benchmark", "monitoring"])
+@pytest.mark.parametrize(
+    "options, named",
+    [
+        (["--resolvers", "1.1.1.1"], "--resolvers"),
+        (["--domains", "a.com"], "--domains"),
+        (["--domains", ""], "--domains"),
+        (
+            ["--resolvers", "1.1.1.1", "--domains", "a.com"],
+            "--resolvers and --domains",
+        ),
+    ],
+)
+def test_own_lists_with_use_defaults(refused, command, options, named):
+    """The built-in lists were queried and the given ones ignored."""
+    refused(
+        [command, "--use-defaults", *options],
+        f"{named} cannot be used with --use-defaults",
+    )
+
+
 @pytest.mark.parametrize("command", ALL[:3], ids=IDS[:3])
 @pytest.mark.parametrize(
     "value, message",
