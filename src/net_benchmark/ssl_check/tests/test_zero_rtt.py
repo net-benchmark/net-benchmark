@@ -10,6 +10,8 @@ isn't present in the test environment.
 from __future__ import annotations
 
 import asyncio
+import ssl
+import time
 
 import pytest
 
@@ -32,8 +34,11 @@ _TEST_TIMEOUT_S = 25.0
 @pytest.fixture
 async def openssl_server(cert_factory, unused_tcp_port):
     """Starts a real `openssl s_server` with early-data support, on a
-    free port, for the duration of one test. `-naccept 3` keeps it alive
-    for the three connections `measure_zero_rtt_timing` makes.
+    free port, for the duration of one test. `-naccept 4` keeps it alive
+    for the four connections `measure_zero_rtt_timing` makes.
+
+    Replay protection is on, as it is by default: openssl accepts early data
+    for a session only once.
     """
     cert_path, key_path, _ = cert_factory(
         common_name="localhost", key=make_key("rsa2048")
@@ -52,7 +57,7 @@ async def openssl_server(cert_factory, unused_tcp_port):
         "-max_early_data",
         "16384",
         "-naccept",
-        "3",
+        "4",
         "-quiet",
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -61,7 +66,7 @@ async def openssl_server(cert_factory, unused_tcp_port):
     try:
         yield unused_tcp_port
     finally:
-        # The server exits on its own once it's handled its -naccept 3
+        # The server exits on its own once it's handled its -naccept 4
         # quota — which is exactly what a successful test run causes, so
         # "already exited" here is the normal case, not a fixture bug.
         if process.returncode is None:
@@ -87,6 +92,16 @@ class TestMeasureZeroRttTiming:
             "unknown",
         )
 
+    # --- 0.6.3: reported as "rejected", because the session was used twice.
+    async def test_early_data_is_accepted_with_replay_protection(
+        self, openssl_server
+    ) -> None:
+        result = await measure_zero_rtt_timing(
+            "localhost", openssl_server, timeout=_TEST_TIMEOUT_S
+        )
+        assert result.error is None
+        assert result.early_data_status == "accepted"
+
     async def test_savings_computed_from_real_timings(self, openssl_server) -> None:
         result = await measure_zero_rtt_timing(
             "localhost", openssl_server, timeout=_TEST_TIMEOUT_S
@@ -94,9 +109,45 @@ class TestMeasureZeroRttTiming:
         assert result.resumption_savings_ms == pytest.approx(
             result.full_handshake_ms - result.resumed_no_early_data_ms
         )
+        assert result.early_data_status == "accepted"
         assert result.early_data_savings_ms == pytest.approx(
             result.resumed_no_early_data_ms - result.resumed_with_early_data_ms
         )
+
+    # --- 0.6.3: a saving was reported although no early data had been sent.
+    @pytest.mark.parametrize(
+        "status, timed", [("rejected", True), ("not_sent", False), ("unknown", True)]
+    )
+    async def test_no_saving_without_accepted_early_data(
+        self,
+        openssl_server,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+        timed: bool,
+    ) -> None:
+        import net_benchmark.ssl_check.zero_rtt as zero_rtt_module
+
+        monkeypatch.setattr(
+            zero_rtt_module, "_parse_early_data_status", lambda output: status
+        )
+        result = await measure_zero_rtt_timing(
+            "localhost", openssl_server, timeout=_TEST_TIMEOUT_S
+        )
+        assert result.early_data_status == status
+        assert result.early_data_savings_ms is None
+        assert (result.resumed_with_early_data_ms is not None) is timed
+        assert result.resumption_savings_ms is not None
+
+    # --- 0.6.3: this waited for the whole timeout and reported a timeout.
+    async def test_server_without_tls13_is_reported_at_once(self, tls_server) -> None:
+        handle = await tls_server(max_version=ssl.TLSVersion.TLSv1_2)
+        started = time.monotonic()
+        result = await measure_zero_rtt_timing(
+            "localhost", handle.port, timeout=_TEST_TIMEOUT_S, address="127.0.0.1"
+        )
+        assert time.monotonic() - started < _TEST_TIMEOUT_S / 2
+        assert result.error is not None and "no TLS 1.3 session" in result.error
+        assert result.full_handshake_ms is None
 
     async def test_unreachable_target_reports_error_not_exception(self) -> None:
         result = await measure_zero_rtt_timing("localhost", 1, timeout=3)

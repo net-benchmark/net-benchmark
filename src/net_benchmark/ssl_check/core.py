@@ -96,6 +96,7 @@ from net_benchmark.ssl_check.ct import (
 from net_benchmark.ssl_check.deep_introspection import (
     ClientSimulationResult,
     DeepIntrospectionResult,
+    ProbeLink,
     default_crypto_executor,
     probe_client_simulation,
     probe_deep_introspection,
@@ -1328,15 +1329,30 @@ class SSLCheckEngine:
                 timeout=self.san_audit_timeout,
             )
 
+        # --- 0.6.3: the four checks below open their own connections. They go to
+        # the address the handshake above used, with the SNI name it sent, so that
+        # one result never describes two servers.
+        address = target.pinned_ip or result.resolved_ip or target.host
+        hostname = self.server_hostname or target.host
+        link = ProbeLink(address=address, timeout=self.handshake_timeout)
+        skip_reason = (
+            f"not run: no answer from this target ({result.status.value})"
+            if result.status in _BACKOFF_STATUSES
+            else None
+        )
+
         # --- TLS 1.3 0-RTT timing (0.6.2 item 11) --------------------------
         # openssl s_client's own -connect handles implicit TLS only; no
         # STARTTLS negotiation flag is threaded through here, matching the
         # same implicit-TLS-only scope the other openssl/CryptoLyzer-backed
         # checks above already have.
         if self.measure_zero_rtt and target.starttls is StartTLSProtocol.NONE:
-            hostname = self.server_hostname or target.host
             result.zero_rtt_timing = await measure_zero_rtt_timing(
-                hostname, target.port, timeout=self.zero_rtt_timeout
+                hostname,
+                target.port,
+                timeout=self.zero_rtt_timeout,
+                address=address,
+                send_sni=self.send_sni,
             )
 
         # --- IPv4/IPv6 certificate consistency (0.6.1 item 17) ------------
@@ -1365,7 +1381,11 @@ class SSLCheckEngine:
         if self.deep_introspection and target.starttls is StartTLSProtocol.NONE:
             assert self._crypto_executor is not None
             result.deep_introspection = await probe_deep_introspection(
-                target.host, target.port, executor=self._crypto_executor
+                hostname,
+                target.port,
+                executor=self._crypto_executor,
+                link=link,
+                skip_reason=skip_reason,
             )
 
         # --- Client simulation (0.6.2 item 23) -----------------------------
@@ -1375,7 +1395,11 @@ class SSLCheckEngine:
         if self.simulate_clients and target.starttls is StartTLSProtocol.NONE:
             assert self._crypto_executor is not None
             result.client_simulation = await probe_client_simulation(
-                target.host, target.port, executor=self._crypto_executor
+                hostname,
+                target.port,
+                executor=self._crypto_executor,
+                link=link,
+                skip_reason=skip_reason,
             )
 
         # --- JARM server fingerprinting (0.6.2 item 24) --------------------
@@ -1384,7 +1408,7 @@ class SSLCheckEngine:
         # crypto executor needed, unlike the CryptoLyzer-backed checks.
         if self.jarm and target.starttls is StartTLSProtocol.NONE:
             result.jarm = await probe_jarm(
-                target.host, target.port, timeout=self.jarm_timeout
+                hostname, target.port, timeout=self.jarm_timeout, address=address
             )
 
         await self._apply_deprecated_tls(target, result)

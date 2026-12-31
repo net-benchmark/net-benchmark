@@ -36,12 +36,14 @@ doesn't recognise, results come back inconclusive rather than guessed at.
 
 What's measured
 ------------------
-Three timed connections to the same target:
+Three timed connections to the same target, and one that is not timed:
 1. A fresh, non-resumed handshake.
 2. A resumed handshake using the session/ticket from (1), without early
    data.
-3. A resumed handshake using the same session/ticket, with early data
-   sent in the first flight.
+3. A resumed handshake with early data sent in the first flight. Its
+   session comes from the untimed connection just before it (0.6.3): a server
+   may accept early data for a session only once, as OpenSSL's replay
+   protection does, and (2) has already used the first one.
 
 Timing includes subprocess-spawn overhead for all three equally, so the
 *comparison* between them (the actual point of this item) is meaningful
@@ -60,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import shutil
 import tempfile
 import time
@@ -81,16 +84,17 @@ class ZeroRttTimingResult:
     full_handshake_ms: Optional[float] = None
     resumed_no_early_data_ms: Optional[float] = None
     resumed_with_early_data_ms: Optional[float] = None
+    # --- 0.6.3: resumed_with_early_data_ms is None when the status is "not_sent":
+    # the server's session does not allow early data, so none was timed.
     # "accepted" | "rejected" | "not_sent" | "unknown"
     early_data_status: Optional[str] = None
     # full_handshake_ms - resumed_no_early_data_ms — the latency PSK
     # resumption alone saves, before early data's own additional saving.
     resumption_savings_ms: Optional[float] = None
     # resumed_no_early_data_ms - resumed_with_early_data_ms — early data's
-    # own marginal saving on top of plain resumption. Only meaningful when
-    # early_data_status == "accepted"; still recorded otherwise (it will
-    # typically be near zero or negative when rejected), with the status
-    # field being what tells a reader whether to trust it as a real save.
+    # own marginal saving on top of plain resumption.
+    # --- 0.6.3: set only if early_data_status is "accepted". Without that no
+    # early data saved anything, and the difference is network noise.
     early_data_savings_ms: Optional[float] = None
     error: Optional[str] = None
 
@@ -106,6 +110,10 @@ class ZeroRttTimingResult:
             "early_data_savings_ms": self.early_data_savings_ms,
             "error": self.error,
         }
+
+
+class NoTLS13SessionError(Exception):
+    """--- 0.6.3: openssl ended before the server sent a TLS 1.3 session."""
 
 
 async def _run_openssl_capture_session(
@@ -145,8 +153,12 @@ async def _run_openssl_capture_session(
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            # Read before the file is looked at: openssl writes it, then exits.
+            ended = process.returncode is not None
             if session_path.exists() and session_path.stat().st_size > 0:
                 return
+            if ended:
+                raise NoTLS13SessionError()
             await asyncio.sleep(0.01)
         raise asyncio.TimeoutError()
     finally:
@@ -192,8 +204,29 @@ def _parse_early_data_status(output: str) -> str:
     return "unknown"
 
 
+def _connect_arguments(
+    host: str, port: int, address: Optional[str], send_sni: bool
+) -> List[str]:
+    """--- 0.6.3: connect to `address` and name `host` in SNI."""
+    where = address or host
+    arguments = ["-connect", f"[{where}]:{port}" if ":" in where else f"{where}:{port}"]
+    if not send_sni:
+        return [*arguments, "-noservername"]
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return [*arguments, "-servername", host]
+    # An IP address is not allowed in SNI; openssl leaves it out by itself.
+    return arguments
+
+
 async def measure_zero_rtt_timing(
-    host: str, port: int, *, timeout: float = DEFAULT_TIMEOUT
+    host: str,
+    port: int,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    address: Optional[str] = None,
+    send_sni: bool = True,
 ) -> ZeroRttTimingResult:
     """Measure the three-connection sequence described in the module
     docstring against `host:port`. `available=False` (not an error) when
@@ -211,21 +244,21 @@ async def measure_zero_rtt_timing(
 
     tmpdir = Path(tempfile.mkdtemp(prefix="net-benchmark-0rtt-"))
     session_path = tmpdir / "session.pem"
+    early_session_path = tmpdir / "early-session.pem"
     request_path = tmpdir / "request.bin"
     # Content is arbitrary — this only needs to be non-empty bytes for
     # -early_data to have something to send; it is never interpreted.
     request_path.write_bytes(b"GET / HTTP/1.0\r\n\r\n")
 
     try:
-        connect_arg = f"{host}:{port}"
+        connect = _connect_arguments(host, port, address, send_sni)
 
         # --- Connection 1: fresh handshake, capture the session ---------
         start = time.perf_counter()
         await _run_openssl_capture_session(
             [
                 "s_client",
-                "-connect",
-                connect_arg,
+                *connect,
                 "-tls1_3",
                 "-sess_out",
                 str(session_path),
@@ -242,8 +275,7 @@ async def measure_zero_rtt_timing(
         await _run_openssl(
             [
                 "s_client",
-                "-connect",
-                connect_arg,
+                *connect,
                 "-tls1_3",
                 "-sess_in",
                 str(session_path),
@@ -270,16 +302,32 @@ async def measure_zero_rtt_timing(
                 result.full_handshake_ms - result.resumed_no_early_data_ms
             )
 
+        # --- 0.6.3: a session that no connection has used yet, not timed.
+        # Offering the first one again made every server that accepts a session
+        # once look as if it rejected early data.
+        await _run_openssl_capture_session(
+            [
+                "s_client",
+                *connect,
+                "-tls1_3",
+                "-sess_out",
+                str(early_session_path),
+                "-ign_eof",
+            ],
+            stdin_data=request_path.read_bytes(),
+            timeout=timeout,
+            session_path=early_session_path,
+        )
+
         # --- Connection 3: resumed, with early data -----------------------
         start = time.perf_counter()
         output3, _code3 = await _run_openssl(
             [
                 "s_client",
-                "-connect",
-                connect_arg,
+                *connect,
                 "-tls1_3",
                 "-sess_in",
-                str(session_path),
+                str(early_session_path),
                 "-early_data",
                 str(request_path),
                 "-no_ign_eof",
@@ -289,14 +337,22 @@ async def measure_zero_rtt_timing(
         )
         result.resumed_with_early_data_ms = (time.perf_counter() - start) * 1000
         result.early_data_status = _parse_early_data_status(output3)
+        if result.early_data_status == "not_sent":
+            result.resumed_with_early_data_ms = None
 
         if (
-            result.resumed_no_early_data_ms is not None
+            result.early_data_status == "accepted"
+            and result.resumed_no_early_data_ms is not None
             and result.resumed_with_early_data_ms is not None
         ):
             result.early_data_savings_ms = (
                 result.resumed_no_early_data_ms - result.resumed_with_early_data_ms
             )
+    except NoTLS13SessionError:
+        result.error = (
+            "no TLS 1.3 session: the target refused TLS 1.3 or closed the "
+            "connection, so there is no 0-RTT to time"
+        )
     except asyncio.TimeoutError:
         result.error = f"openssl subprocess did not complete within {timeout}s"
     except OSError as exc:
@@ -305,6 +361,7 @@ async def measure_zero_rtt_timing(
         with contextlib.suppress(OSError):
             request_path.unlink(missing_ok=True)
             session_path.unlink(missing_ok=True)
+            early_session_path.unlink(missing_ok=True)
             tmpdir.rmdir()
 
     return result
