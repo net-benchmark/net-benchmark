@@ -557,7 +557,11 @@ async def _fetch_crl(
     timeout: float,
     cache: Optional[CRLCache] = None,
 ) -> Tuple[Optional[x509.CertificateRevocationList], Optional[str], bool]:
-    """Returns (crl_or_None, error_or_None, served_from_cache)."""
+    """Returns (crl_or_None, error_or_None, served_from_cache).
+
+    --- 0.6.3: reads the cache but no longer writes it. Only `check_crl` knows
+    whether the CRL is signed by the right CA and still current.
+    """
     if cache is not None:
         cached = cache.get(url)
         if cached is not None:
@@ -594,10 +598,17 @@ async def _fetch_crl(
             crl = loader(body_bytes)
         except ValueError:
             continue
-        if cache is not None:
-            cache.put(url, body_bytes)
         return crl, None, False
     return None, f"{url}: response did not parse as a CRL", False
+
+
+def _crl_is_usable(
+    crl: x509.CertificateRevocationList, signing_key: Any, now: datetime
+) -> bool:
+    """--- 0.6.3: signed by the issuer, and `next_update` has not passed."""
+    if signing_key is None or not crl.is_signature_valid(signing_key):
+        return False
+    return crl.next_update_utc is None or now <= crl.next_update_utc
 
 
 async def check_crl(
@@ -616,17 +627,25 @@ async def check_crl(
     directly onto `audit`, same reasoning as `check_ocsp`.
     """
     last_inconclusive: Optional[CRLStatus] = None
+    signing_key = _crl_signing_key(issuer)
 
     for url in urls:
         crl, fetch_error, from_cache = await _fetch_crl(
             client, url, timeout=timeout, cache=cache
         )
+        # --- 0.6.3: a cached copy that proves nothing is fetched again. A CA that
+        # had served one bad CRL kept a revoked certificate passing for as long as
+        # that copy stayed in the cache, also after the CA had fixed it.
+        # `is not None`: a CRL without entries is falsy.
+        if from_cache and crl is not None and not _crl_is_usable(crl, signing_key, now):
+            crl, fetch_error, from_cache = await _fetch_crl(
+                client, url, timeout=timeout
+            )
         if crl is None:
             if fetch_error:
                 audit.check_errors.append(fetch_error)
             continue
 
-        signing_key = _crl_signing_key(issuer)
         if signing_key is None or not crl.is_signature_valid(signing_key):
             audit.check_errors.append(
                 f"{url}: CRL signature did not verify against the issuer"
@@ -646,6 +665,8 @@ async def check_crl(
             audit.check_errors.append(f"{url}: CRL is stale (next_update has passed)")
             last_inconclusive = CRLStatus.STALE
             continue
+        if cache is not None and not from_cache:
+            cache.put(url, crl.public_bytes(Encoding.DER))
 
         entry = crl.get_revoked_certificate_by_serial_number(leaf.serial_number)
         if entry is not None:

@@ -592,6 +592,53 @@ class TestCRLCache:
         assert audit1.crl_status is CRLStatus.GOOD
         assert audit2.crl_status is CRLStatus.GOOD
 
+    # --- 0.6.3: the bad copy was cached and used until it expired, so a revoked
+    # certificate passed long after the CA had fixed its CRL.
+    @pytest.mark.parametrize("problem", ["wrong_signature", "stale"])
+    @pytest.mark.parametrize("already_cached", [False, True])
+    async def test_unusable_crl_is_fetched_again(
+        self,
+        fixture: RevocationFixture,
+        tmp_path,
+        problem: str,
+        already_cached: bool,
+    ) -> None:
+        from net_benchmark.ssl_check.revocation import CRLCache
+
+        serials = [fixture.leaf_cert.serial_number]
+        if problem == "stale":
+            bad = fixture.crl(
+                last_update=NOW - datetime.timedelta(days=9),
+                next_update=NOW - datetime.timedelta(days=1),
+            )
+        else:
+            bad = fixture.crl(signer_key=ec.generate_private_key(ec.SECP256R1()))
+        served = [bad, fixture.crl(revoked_serials=serials)]
+        cache = CRLCache(directory=tmp_path / "crl-cache")
+        if already_cached:  # written by an earlier version
+            cache.put(CRL_URL, served.pop(0))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=served.pop(0))
+
+        audits = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                audits.append(
+                    await check_revocation(
+                        fixture.leaf_der,
+                        fixture.endpoints(ocsp_urls=[]),
+                        client=client,
+                        issuer=fixture.issuer_cert,
+                        now=NOW,
+                        crl_cache=cache,
+                    )
+                )
+        assert audits[0].revoked is (True if already_cached else None)
+        assert audits[1].revoked is True
+        assert audits[1].crl_from_cache is already_cached
+        assert served == []
+
     async def test_use_crl_cache_false_disables_caching(
         self, fixture: RevocationFixture, tmp_path, monkeypatch
     ) -> None:

@@ -1065,8 +1065,8 @@ def check(
 
             # --- 0.6.3: "Weak keys: 0" reads as a clean result, so a count is
             # shown only if there was a handshake or a certificate to assess.
-            def _count(key: str, assessed: str) -> str:
-                return str(overall[key]) if overall[assessed] else "N/A"
+            def _count(key: str) -> str:
+                return "N/A" if overall[key] is None else str(overall[key])
 
             summary_lines = [
                 f"Total targets:     {overall['total_checks']}",
@@ -1076,14 +1076,10 @@ def check(
                 f"Certificates seen: {overall['certificates_observed']}",
                 f"Soonest expiry:    "
                 f"{f'{expiry_min} days' if expiry_min is not None else 'N/A'}",
-                f"Deprecated TLS:    "
-                f"{_count('deprecated_tls_targets', 'measured_checks')}",
-                f"Weak keys:         "
-                f"{_count('weak_key_targets', 'certificates_observed')}",
-                f"Expired certs:     "
-                f"{_count('expired_targets', 'certificates_observed')}",
-                f"Hostname mismatch: "
-                f"{_count('hostname_mismatch_targets', 'certificates_observed')}",
+                f"Deprecated TLS:    " f"{_count('deprecated_tls_targets')}",
+                f"Weak keys:         " f"{_count('weak_key_targets')}",
+                f"Expired certs:     " f"{_count('expired_targets')}",
+                f"Hostname mismatch: " f"{_count('hostname_mismatch_targets')}",
             ]
             click.echo(summary_box(summary_lines))
 

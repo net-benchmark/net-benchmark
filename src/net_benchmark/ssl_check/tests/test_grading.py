@@ -353,6 +353,48 @@ class TestBaseScoring:
         assert grade.numerical_score == 73.5
         assert grade.grade is Grade.C
 
+    # --- 0.6.3: one suite without forward secrecy capped the grade at B with
+    # "no forward secrecy support", next to ECDHE suites.
+    @pytest.mark.parametrize(
+        "ciphers, versions, groups, capped",
+        [
+            (["AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256"], [], [], False),
+            (["AES128-GCM-SHA256", "DHE-RSA-AES128-GCM-SHA256"], [], [], False),
+            (["AES128-GCM-SHA256"], ["TLS 1.3"], [], False),
+            (["AES128-GCM-SHA256"], [], ["X25519"], False),
+            (["AES128-GCM-SHA256"], [], [], True),
+        ],
+    )
+    def test_forward_secrecy_cap(
+        self,
+        ciphers: list[str],
+        versions: list[str],
+        groups: list[str],
+        capped: bool,
+    ) -> None:
+        result = _base_result(
+            enumeration=EnumerationResult(
+                attempted=True,
+                versions=[VersionSupport(TLSVersion.TLSV1_2, True)],
+                ciphers=[
+                    CipherSupport(name, None, True, CipherStrength.A, "")
+                    for name in ciphers
+                ],
+            ),
+            deep_introspection=DeepIntrospectionResult(
+                attempted=True,
+                versions=VersionProbeResult(
+                    attempted=True, versions=["TLS 1.2", *versions]
+                ),
+                named_groups=NamedGroupsResult(attempted=True, groups=groups),
+                vulnerabilities=VulnerabilitiesResult(
+                    attempted=True, non_forward_secret=True
+                ),
+            ),
+        )
+        rules = grade_certificate(result).applied_rules
+        assert any("no forward secrecy" in rule for rule in rules) is capped
+
     def test_only_rc4_fails(self) -> None:
         result = _base_result(
             enumeration=EnumerationResult(

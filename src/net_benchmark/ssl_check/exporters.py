@@ -539,6 +539,8 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     len(result.deep_introspection.tls13_ciphers.suites)
                     if result.deep_introspection is not None
                     and result.deep_introspection.tls13_ciphers is not None
+                    # --- 0.6.3: empty when the probe failed, here and below
+                    and result.deep_introspection.tls13_ciphers.error is None
                     else None
                 ),
                 "dhe_key_reuse": (
@@ -551,6 +553,7 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     bool(result.deep_introspection.named_groups.post_quantum_groups)
                     if result.deep_introspection is not None
                     and result.deep_introspection.named_groups is not None
+                    and result.deep_introspection.named_groups.error is None
                     else None
                 ),
                 "vulnerability_flags_set": (

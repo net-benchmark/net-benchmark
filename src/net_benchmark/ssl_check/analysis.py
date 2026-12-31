@@ -884,6 +884,13 @@ class SSLAnalyzer:
         cert_days = measured["cert_expiry_days"].dropna()
         histogram = self._merged_histogram(self.results)
 
+        # --- 0.6.3: None when no target had anything to assess. "0 expired" reads
+        # as a clean result, and the screen already says N/A.
+        def _found(series: "pd.Series[Any]") -> Optional[int]:
+            return int(series.eq(True).sum()) if series.notna().any() else None
+
+        hostname_checked = measured[measured["hostname_checked"].astype(bool)]
+
         return {
             "total_checks": int(len(self.df)),
             "measured_checks": int(measured_mask.sum()),
@@ -891,14 +898,11 @@ class SSLAnalyzer:
             "compliant_checks": int(self.df[evaluated_mask]["compliant"].sum()),
             "targets": int(self.df["target"].nunique()),
             "hosts": int(self.df["host"].nunique()),
-            "deprecated_tls_targets": int(measured["tls_deprecated"].eq(True).sum()),
-            "weak_key_targets": int(measured["weak_key"].eq(True).sum()),
-            "expired_targets": int(measured["cert_expired"].eq(True).sum()),
-            "hostname_mismatch_targets": int(
-                (
-                    measured["hostname_checked"].astype(bool)
-                    & ~measured["hostname_ok"].astype(bool)
-                ).sum()
+            "deprecated_tls_targets": _found(measured["tls_deprecated"]),
+            "weak_key_targets": _found(measured["weak_key"]),
+            "expired_targets": _found(measured["cert_expired"]),
+            "hostname_mismatch_targets": _found(
+                ~hostname_checked["hostname_ok"].astype(bool)
             ),
             "cert_expiry_days_min": (int(cert_days.min()) if len(cert_days) else None),
             "certificates_observed": int(len(cert_days)),

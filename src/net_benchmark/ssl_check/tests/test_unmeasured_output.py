@@ -215,3 +215,48 @@ def test_terminal_summary(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     output = run(monkeypatch, tmp_path, [live(), dead()], "--formats", "").output
     lines = summary_lines(output)
     assert [lines[label] for label in labels] == ["0"] * 4
+
+
+def test_overall_counts_are_null_when_nothing_was_assessed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The JSON file and the screen agree: null and N/A, or the same number."""
+    labels = {
+        "deprecated_tls_targets": "Deprecated TLS",
+        "weak_key_targets": "Weak keys",
+        "expired_targets": "Expired certs",
+        "hostname_mismatch_targets": "Hostname mismatch",
+    }
+    for name, results, expected in (
+        ("dead", [dead()], None),
+        ("mixed", [live(), dead()], 0),
+    ):
+        folder = tmp_path / name
+        output = run(monkeypatch, folder, results, "--formats", "csv", "--json").output
+        (json_file,) = folder.glob("*.json")
+        overall = strict_json(json_file.read_text(encoding="utf-8"))["overall"]
+        assert {overall[key] for key in labels} == {expected}
+        shown = {summary_lines(output)[label] for label in labels.values()}
+        assert shown == {"N/A" if expected is None else "0"}
+
+
+@pytest.mark.parametrize(
+    "error, cells", [("unreachable", ("", "")), (None, (0, False))]
+)
+def test_failed_deep_probes_leave_their_csv_cells_empty(error: Any, cells: Any) -> None:
+    from net_benchmark.ssl_check.deep_introspection import (
+        DeepIntrospectionResult,
+        NamedGroupsResult,
+        TLS13CipherResult,
+    )
+    from net_benchmark.ssl_check.exporters import _raw_rows
+
+    result = live()
+    result.deep_introspection = DeepIntrospectionResult(
+        attempted=True,
+        named_groups=NamedGroupsResult(attempted=True, error=error),
+        tls13_ciphers=TLS13CipherResult(attempted=True, error=error),
+    )
+    (row,) = _raw_rows([result])
+    names = ("negotiable_tls13_cipher_count", "post_quantum_group_negotiable")
+    assert tuple("" if row[n] is None else row[n] for n in names) == cells
