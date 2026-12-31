@@ -17,6 +17,20 @@ negotiate TLS 1.3 regardless of what `SSLContext.get_ciphers()` continues to
 list (see below). A version or cipher counts as supported iff the resulting
 handshake status is `HandshakeStatus.OK`.
 
+--- 0.6.3: "not supported" needs the server's answer
+----------------------------------------------------
+`supported` is `None`, with the reason in `error`, when the target never got to
+refuse: this computer cannot offer the version or cipher (`NO_PROTOCOLS_AVAILABLE`
+for SSLv3 on every current OpenSSL build, `NO_CIPHERS_AVAILABLE` for PSK suites),
+the target could not be reached or did not answer, or this computer ended a
+handshake the server had accepted. See `_verdict()`.
+
+TLS 1.0 and 1.1 are probed at OpenSSL security level 0. At the default level the
+client refuses to offer them, so no server could ever be found to accept them.
+`--ciphers` does not apply to any version probe: the question is whether the
+server accepts the version, and a narrow list would turn "no cipher in common"
+into "version not supported".
+
 TLS 1.3 is not individually cipher-probed (item 2's own scope note)
 ----------------------------------------------------------------------
 "Stdlib ssl cannot individually disable TLS 1.3 suites via set_ciphers(), so
@@ -57,12 +71,14 @@ every existing test stay unaffected.
 
 from __future__ import annotations
 
+import re
 import ssl
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Tuple
 
 from net_benchmark.ssl_check.handshake import (
+    HandshakeResult,
     HandshakeStatus,
     ProbeConfig,
     StartTLSProtocol,
@@ -81,6 +97,30 @@ DEFAULT_VERSION_CANDIDATES: Tuple[Tuple[TLSVersion, "ssl.TLSVersion"], ...] = (
     (TLSVersion.TLSV1_2, ssl.TLSVersion.TLSv1_2),
     (TLSVersion.TLSV1_3, ssl.TLSVersion.TLSv1_3),
 )
+
+# --- 0.6.3: cipher string for the TLS 1.0 and 1.1 version probes only; see the
+# module docstring.
+_LEGACY_VERSIONS = (TLSVersion.TLSV1_0, TLSVersion.TLSV1_1)
+_LEGACY_VERSION_CIPHERS = "DEFAULT:@SECLEVEL=0"
+
+# --- 0.6.3: OpenSSL reasons raised by this computer after the server had accepted
+# the version and the cipher. The server did not refuse anything.
+_LOCAL_REFUSALS = frozenset(
+    {
+        "DH_KEY_TOO_SMALL",
+        "LEGACY_SIGALG_DISALLOWED_OR_UNSUPPORTED",
+        "UNSAFE_LEGACY_RENEGOTIATION_DISABLED",
+        "WRONG_SIGNATURE_TYPE",
+    }
+)
+# In a cipher probe this one too: the server picked the suite at a TLS version
+# below the probe's floor. In a version probe it is the server's answer: it
+# picked another version than the one asked for.
+_LOCAL_CIPHER_REFUSALS = _LOCAL_REFUSALS | {"UNSUPPORTED_PROTOCOL"}
+
+# The reason in "[SSL:DH_KEY_TOO_SMALL] ...", as handshake._format_ssl_error
+# writes it.
+_ERROR_REASON = re.compile(r"\[[^:\]]*:([^\]]+)\]")
 
 
 class CipherStrength(str, Enum):
@@ -144,7 +184,8 @@ def rate_cipher_strength(name: str) -> Tuple[CipherStrength, str]:
 @dataclass
 class VersionSupport:
     version: TLSVersion
-    supported: bool
+    # --- 0.6.3: None means not tested, with the reason in `error`.
+    supported: Optional[bool]
     error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -159,7 +200,8 @@ class VersionSupport:
 class CipherSupport:
     name: str
     iana_code: Optional[int]
-    supported: bool
+    # --- 0.6.3: None means not tested, with the reason in `error`.
+    supported: Optional[bool]
     strength: CipherStrength
     strength_reason: str
     error: Optional[str] = None
@@ -229,6 +271,28 @@ def local_tls12_and_below_ciphers() -> List[Tuple[str, Optional[int]]]:
     return result
 
 
+def _verdict(
+    handshake: HandshakeResult, local_refusals: AbstractSet[str]
+) -> Tuple[Optional[bool], Optional[str]]:
+    """--- 0.6.3: (supported, error) for one probe.
+
+    False only when the server refused: it sent an alert, chose something else,
+    or closed the connection. Without a ClientHello on the wire, or without any
+    answer to it, nothing is known about the server.
+    """
+    if handshake.status is HandshakeStatus.OK:
+        return True, None
+    error = handshake.error_message or handshake.status.value
+    reason = _ERROR_REASON.match(error)
+    if (
+        handshake.handshake_bytes_sent == 0
+        or handshake.status is HandshakeStatus.HANDSHAKE_TIMEOUT
+        or (reason is not None and reason.group(1) in local_refusals)
+    ):
+        return None, f"not tested: {error}"
+    return False, error
+
+
 async def enumerate_protocol(
     host: str,
     port: int,
@@ -256,17 +320,20 @@ async def enumerate_protocol(
             base_config,
             min_version=ssl_version,
             max_version=ssl_version,
-            cipher_string=None,
+            cipher_string=(
+                _LEGACY_VERSION_CIPHERS if version_enum in _LEGACY_VERSIONS else None
+            ),
         )
         try:
             handshake = await probe_tls(host, port, starttls=starttls, config=config)
-        except ssl.SSLError as exc:
-            result.versions.append(VersionSupport(version_enum, False, str(exc)))
+        except (ssl.SSLError, ValueError) as exc:
+            # The local OpenSSL refused the version (ValueError) or the cipher
+            # string, before anything was sent.
+            result.versions.append(
+                VersionSupport(version_enum, None, f"not tested: {exc}")
+            )
             continue
-        supported = handshake.status == HandshakeStatus.OK
-        error = (
-            None if supported else (handshake.error_message or handshake.status.value)
-        )
+        supported, error = _verdict(handshake, _LOCAL_REFUSALS)
         result.versions.append(VersionSupport(version_enum, supported, error))
 
     if include_ciphers:
@@ -289,15 +356,12 @@ async def enumerate_protocol(
                 )
             except ssl.SSLError as exc:
                 result.ciphers.append(
-                    CipherSupport(name, code, False, strength, reason, str(exc))
+                    CipherSupport(
+                        name, code, None, strength, reason, f"not tested: {exc}"
+                    )
                 )
                 continue
-            supported = handshake.status == HandshakeStatus.OK
-            error = (
-                None
-                if supported
-                else (handshake.error_message or handshake.status.value)
-            )
+            supported, error = _verdict(handshake, _LOCAL_CIPHER_REFUSALS)
             result.ciphers.append(
                 CipherSupport(name, code, supported, strength, reason, error)
             )

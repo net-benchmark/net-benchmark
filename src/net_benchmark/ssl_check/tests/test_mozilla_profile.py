@@ -431,3 +431,55 @@ class TestFetchGuidelines:
             data, error = await fetch_guidelines(client, cache_path=self.cache_path)
         assert data is None
         assert error is not None
+
+
+class TestUntestedVersions:
+    """--- 0.6.3: `supported=None` is neither "offered" nor "missing"."""
+
+    @staticmethod
+    def _evaluate(versions, ciphers=()):
+        result = _base_result(
+            certificate=None,
+            enumeration=EnumerationResult(
+                attempted=True,
+                versions=[
+                    VersionSupport(v, s, None if s else "not tested: reason")
+                    for v, s in versions.items()
+                ],
+                ciphers=[
+                    CipherSupport(name, None, s, CipherStrength.A, "ok")
+                    for name, s in dict(ciphers).items()
+                ],
+            ),
+        )
+        spec = REAL_GUIDELINES["configurations"]["intermediate"]
+        return evaluate_profile("intermediate", spec, result)
+
+    def test_untested_required_version_is_not_missing(self) -> None:
+        refused = self._evaluate({TLSVersion.TLSV1_2: True, TLSVersion.TLSV1_3: False})
+        assert [v.observed for v in refused.violations] == ["missing TLS1.3"]
+
+        untested = self._evaluate({TLSVersion.TLSV1_2: True, TLSVersion.TLSV1_3: None})
+        assert untested.violations == []
+        assert "tls_versions — TLSv1.3 not tested: reason" in untested.not_evaluated
+
+    def test_untested_forbidden_version_is_named(self) -> None:
+        outcome = self._evaluate(
+            {
+                TLSVersion.SSLV3: None,
+                TLSVersion.TLSV1_2: True,
+                TLSVersion.TLSV1_3: True,
+            },
+            {"DHE-RSA-AES128-GCM-SHA256": None},
+        )
+        assert outcome.compliant is True
+        assert "tls_versions — SSLv3 not tested: reason" in outcome.not_evaluated
+        assert "ciphers — not tested: DHE-RSA-AES128-GCM-SHA256" in (
+            outcome.not_evaluated
+        )
+
+    def test_target_that_was_never_reached_has_no_verdict(self) -> None:
+        outcome = self._evaluate(
+            dict.fromkeys(TLSVersion), {"ECDHE-RSA-AES128-GCM-SHA256": None}
+        )
+        assert outcome.compliant is None
