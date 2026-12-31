@@ -37,6 +37,7 @@ from net_benchmark.ssl_check.certificate import (
     PublicKeyInfo,
     RevocationEndpoints,
 )
+from net_benchmark.ssl_check.chain import ChainAudit
 from net_benchmark.ssl_check.cli import ssl as ssl_group
 from net_benchmark.ssl_check.core import SSLResult, SSLTarget
 from net_benchmark.ssl_check.handshake import (
@@ -383,6 +384,119 @@ class TestOptionValidationErrors:
         )
         assert result.exit_code == 2
         assert "invalid --resolve" in result.output
+
+
+# --- 0.6.3: options that do nothing unless another option is set
+class TestIgnoredOptionsAreRefused:
+    """An option that would be ignored must not let a CI gate pass.
+
+    `mock_check_targets` returns a healthy result for every target, so each
+    refused command below would exit 0 if the option were ignored. An empty
+    `mock_check_targets` afterwards shows that no target was contacted.
+    """
+
+    GATE = ["--threshold", "success_rate>=100", "--formats", "", "--quiet"]
+
+    @pytest.mark.parametrize(
+        "args, named",
+        [
+            (
+                ["--targets", "example.test", "--require-valid-chain"],
+                ["--require-valid-chain", "--verify-chain"],
+            ),
+            (
+                ["--use-defaults", "--resolve", "www.google.com:443:192.0.2.1"],
+                ["--resolve", "--use-defaults"],
+            ),
+            (["--use-defaults", "--all-ports"], ["--all-ports", "--use-defaults"]),
+            (
+                ["--use-defaults", "--ports", "443,8443"],
+                ["--ports", "--use-defaults"],
+            ),
+            (
+                ["--use-defaults", "--all-ports", "--ports", "443,8443"],
+                ["--ports", "--use-defaults"],
+            ),
+        ],
+    )
+    def test_refused_before_any_check(
+        self,
+        runner: CliRunner,
+        mock_check_targets: List[SSLTarget],
+        tmp_path: Path,
+        args: List[str],
+        named: List[str],
+    ) -> None:
+        result = runner.invoke(
+            ssl_group, ["check", *args, *self.GATE, "--output", str(tmp_path)]
+        )
+        assert result.exit_code == 2, result.output
+        # The usage line above the message never lists option names.
+        for option in named:
+            assert option in result.output
+        assert mock_check_targets == []
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--targets", "example.test", "--verify-chain", "--require-valid-chain"],
+            ["--targets", "example.test", "--resolve", "example.test:443:192.0.2.1"],
+            ["--targets", "example.test", "--all-ports"],
+            ["--use-defaults", "--ports", "8443"],
+            ["--use-defaults", "--all-ports", "--ports", "8443"],
+            # No effect on the verdict without their partner: still accepted.
+            ["--targets", "example.test", "--check-cross-sign"],
+            ["--targets", "example.test", "--allow-revoked"],
+        ],
+    )
+    def test_valid_combinations_still_run(
+        self,
+        runner: CliRunner,
+        mock_check_targets: List[SSLTarget],
+        tmp_path: Path,
+        args: List[str],
+    ) -> None:
+        result = runner.invoke(
+            ssl_group, ["check", *args, *self.GATE, "--output", str(tmp_path)]
+        )
+        assert result.exit_code == 0, result.output
+        assert mock_check_targets
+
+    @pytest.mark.parametrize("verified, exit_code", [(True, 0), (False, 1)])
+    def test_require_valid_chain_decides_the_gate(
+        self,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        verified: bool,
+        exit_code: int,
+    ) -> None:
+        """With both options, a chain that does not validate fails the job."""
+
+        async def _check(self: Any, targets: Any) -> List[SSLResult]:
+            assert self.verify_chain is True
+            results = [make_cli_result(host=t.host, port=t.port) for t in targets]
+            for r in results:
+                r.chain_audit = ChainAudit(attempted=True, verified=verified)
+            return results
+
+        monkeypatch.setattr(
+            "net_benchmark.ssl_check.core.SSLCheckEngine.check_targets", _check
+        )
+        result = runner.invoke(
+            ssl_group,
+            [
+                "check",
+                "--targets",
+                "example.test",
+                "--verify-chain",
+                "--require-valid-chain",
+                *self.GATE,
+                "--output",
+                str(tmp_path),
+            ],
+        )
+        assert result.exit_code == exit_code, result.output
 
 
 class TestStarttlsOverride:

@@ -145,6 +145,42 @@ def _parse_tls_version(raw: Optional[str], flag_name: str) -> Optional[TLSVersio
     raise click.UsageError(f"invalid {flag_name} {raw!r}. Use one of: {valid}")
 
 
+# --- 0.6.3: options that do nothing unless another option is set
+def _reject_ignored_options(
+    *,
+    require_valid_chain: bool,
+    verify_chain: bool,
+    use_defaults: bool,
+    resolve_specs: Sequence[str],
+    ports: Optional[str],
+    port_list: Sequence[int],
+) -> None:
+    """Refuse an option that would be ignored in a way that lets a gate pass.
+
+    Only options whose missing partner can turn a failing run into a passing
+    one belong here: a required check that never runs, or an address or port
+    that is never contacted. An option that merely has no effect on the
+    verdict, such as --chain-timeout without --verify-chain, is accepted.
+    """
+    if require_valid_chain and not verify_chain:
+        raise click.UsageError(
+            "--require-valid-chain requires --verify-chain: without it the "
+            "chain is never checked."
+        )
+    if use_defaults and resolve_specs:
+        raise click.UsageError(
+            "--resolve cannot be used with --use-defaults: the built-in targets "
+            "are never pinned. Use --targets instead."
+        )
+    if use_defaults and len(set(port_list)) > 1:
+        # An explicit --ports wins over --all-ports, so it is the one to name.
+        option = "--ports with more than one port" if ports else "--all-ports"
+        raise click.UsageError(
+            f"{option} cannot be used with --use-defaults: the built-in targets "
+            "are checked on one port only. Use --targets instead."
+        )
+
+
 def _parse_as_of(raw: Optional[str]) -> Optional[datetime]:
     """--as-of (item 55). Accepts an ISO 8601 date or datetime.
 
@@ -212,14 +248,15 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     "--ports",
     default=None,
     help="Comma-separated ports applied to targets with no explicit port. "
-    "Default: 443.",
+    "Default: 443. With --use-defaults, one port only.",
 )
 @click.option(
     "--all-ports",
     is_flag=True,
     help=f"Scan the common TLS/STARTTLS port set "
     f"({', '.join(str(p) for p in DEFAULT_SCAN_PORTS)}) for targets with no "
-    "explicit port. Overridden by an explicit --ports.",
+    "explicit port. Overridden by an explicit --ports. Not available with "
+    "--use-defaults.",
 )
 @click.option(
     "--resolve",
@@ -227,7 +264,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     multiple=True,
     default=None,
     help="Pin a target to an IP without DNS lookup: 'host:port:ip' "
-    "(repeatable). IPv6 addresses are supported.",
+    "(repeatable). IPv6 addresses are supported. Not available with "
+    "--use-defaults.",
 )
 @click.option(
     "--starttls",
@@ -439,7 +477,7 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     "--require-valid-chain",
     is_flag=True,
     help="Flag a certificate whose chain did not validate against the "
-    "trust store. Only meaningful with --verify-chain; ignored otherwise.",
+    "trust store. Requires --verify-chain.",
 )
 # ── revocation (roadmap discussion #45, SSL items 17-18) ──
 @click.option(
@@ -783,6 +821,14 @@ def check(
     tls_floor = _parse_tls_version(min_tls_version, "--min-tls-version")
     evaluation_instant = _parse_as_of(as_of)
     starttls_forced = _parse_starttls_override(starttls_override)
+    _reject_ignored_options(
+        require_valid_chain=require_valid_chain,
+        verify_chain=verify_chain,
+        use_defaults=use_defaults,
+        resolve_specs=resolve_specs,
+        ports=ports,
+        port_list=port_list,
+    )
 
     # ── parse targets ───────────────────────────────────────────────────
     try:
