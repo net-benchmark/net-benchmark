@@ -410,6 +410,12 @@ class TestIgnoredOptionsAreRefused:
             ),
             (["--use-defaults", "--all-ports"], ["--all-ports", "--use-defaults"]),
             (
+                ["--use-defaults", "--targets", "example.test"],
+                ["--targets", "--use-defaults"],
+            ),
+            # An unset variable in a CI job: still a request for own targets.
+            (["--use-defaults", "--targets", ""], ["--targets", "--use-defaults"]),
+            (
                 ["--use-defaults", "--ports", "443,8443"],
                 ["--ports", "--use-defaults"],
             ),
@@ -668,6 +674,34 @@ class TestThresholdGating:
         assert list(
             tmp_path.glob("*_summary.csv")
         ), "summary export missing despite failure"
+
+
+# --- 0.6.3: a rate of 0 used to pass for a target that did not answer
+class TestUnmeasuredTargetFailsTheGate:
+    @pytest.mark.parametrize(
+        "threshold",
+        ["deprecated_tls_rate==0", "weak_key_rate==0", "expired_rate==0"],
+    )
+    def test_exits_one_with_the_reason(
+        self,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        threshold: str,
+    ) -> None:
+        async def _unreachable(self: Any, targets: Any) -> List[SSLResult]:
+            return [make_cli_result(host=t.host, measured=False) for t in targets]
+
+        monkeypatch.setattr(
+            "net_benchmark.ssl_check.core.SSLCheckEngine.check_targets", _unreachable
+        )
+        args = ["check", "--targets", "down.test", "--threshold", threshold]
+        result = runner.invoke(
+            ssl_group, [*args, "--formats", "", "--output", str(tmp_path)]
+        )
+        assert result.exit_code == 1, result.output
+        assert "was not measured: no handshake with this target" in result.output
+        assert "unknown metric" not in result.output
 
 
 class TestExportFormats:

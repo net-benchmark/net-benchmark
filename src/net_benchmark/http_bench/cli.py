@@ -53,7 +53,12 @@ from net_benchmark.http_bench.load_test_exporters import (
     LoadTestPDFExporter,
     export_latency_histograms,
 )
-from net_benchmark.utils.helpers import create_progress_bar, format_latency, to_json
+from net_benchmark.utils.helpers import (
+    create_progress_bar,
+    format_latency,
+    reject_with_defaults,
+    to_json,
+)
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -388,6 +393,7 @@ def benchmark(
     # --- 0.6.3: every validation failure in this command is a usage error
     # (exit 2), as in `load-test` and `ssl check`, and is raised before the
     # output folder is created or a request is sent.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 
@@ -801,6 +807,7 @@ def top(
     Mirrors: dns top --limit N
     """
     # --- 0.6.3: usage errors exit 2, as in `benchmark`.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 
@@ -933,6 +940,7 @@ def monitoring(
     Press Ctrl-C to stop.
     """
     # --- 0.6.3: usage errors exit 2, as in `benchmark`.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 
@@ -1749,6 +1757,7 @@ def load_test(
     # (exit 2), like a malformed --threshold and like `ssl check`. Printing the
     # message and returning exited 0, so a CI job that had measured nothing was
     # reported as a pass.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 

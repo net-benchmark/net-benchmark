@@ -1856,3 +1856,19 @@ class TestHelperFunctions:
         captured = capsys.readouterr()
         assert captured.out == ""
         assert all_ok is True
+
+
+# --- 0.6.3: --use-defaults used to win silently over --targets
+@pytest.mark.parametrize("command", ["benchmark", "top", "monitoring", "load-test"])
+@pytest.mark.parametrize("targets", ["https://mine.test", ""])
+def test_targets_with_use_defaults_is_refused(monkeypatch, tmp_path, command, targets):
+    """Refused before any target list is loaded, so nothing can be requested."""
+    monkeypatch.chdir(tmp_path)
+    loaded = MagicMock(side_effect=AssertionError("targets were loaded"))
+    monkeypatch.setattr(TargetManager, "get_default_targets", loaded)
+    monkeypatch.setattr(TargetManager, "parse_targets_input", loaded)
+    result = CliRunner().invoke(http, [command, "--targets", targets, "--use-defaults"])
+    assert result.exit_code == 2, result.output
+    assert "Error: --targets cannot be used with --use-defaults" in result.output
+    loaded.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
