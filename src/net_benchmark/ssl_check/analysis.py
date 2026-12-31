@@ -76,7 +76,7 @@ __all__ = [
 ]
 
 
-# The percentile fields are 0.0 when too few samples were collected (item 57).
+# Withheld when too few samples were collected (item 57).
 _PERCENTILE_METRICS: FrozenSet[str] = frozenset(
     {
         "median_latency",
@@ -222,12 +222,11 @@ class HostStats:
     latency_histogram: Optional[LatencyHistogram] = None
     latency_overflow_count: int = 0
     # Set when every measured check refused percentiles for too few samples
-    # (item 57). The percentile fields are 0.0 in that case and must not be
-    # read as measurements.
+    # (item 57). The percentile fields are NaN in that case.
     percentiles_refused: bool = False
     # --- 0.6.3: metrics this target gave no data for although it was measured,
-    # such as avg_starttls_ms on an implicit TLS port. Their fields are 0.0 and
-    # must not be read as measurements; the metric namespace leaves them out.
+    # such as avg_starttls_ms on an implicit TLS port. Their fields are NaN, and
+    # the metric namespace leaves them out.
     unmeasured_metrics: FrozenSet[str] = frozenset()
 
     # --- expiry alert tiers (item 42) ---
@@ -359,9 +358,8 @@ def build_ssl_metric_namespace(
         namespace.pop(name, None)
 
     if stats.percentiles_refused:
-        # Item 57 — the percentile fields are 0.0 because too few samples were
-        # collected to report them, and 0.0 would pass every `<` gate ever
-        # written. Dropped so the threshold fails with a reason instead.
+        # Item 57 — too few samples were collected to report percentiles.
+        # Dropped so the threshold fails with a reason.
         for name in _PERCENTILE_METRICS:
             namespace.pop(name, None)
 
@@ -579,14 +577,16 @@ class SSLAnalyzer:
 
     # -- helpers ----------------------------------------------------------
 
+    # --- 0.6.3: NaN when there is no data, as in the DNS and HTTP analyzers. 0.0
+    # reads as a measurement: no weak keys, or a handshake that took no time.
     @staticmethod
     def _rate(numerator: int, denominator: int) -> float:
-        return (numerator / denominator * 100.0) if denominator else 0.0
+        return (numerator / denominator * 100.0) if denominator else float("nan")
 
     @staticmethod
     def _mean(series: "pd.Series[Any]") -> float:
         clean = series.dropna()
-        return float(clean.mean()) if len(clean) else 0.0
+        return float(clean.mean()) if len(clean) else float("nan")
 
     def _merged_histogram(
         self,
@@ -658,10 +658,9 @@ class SSLAnalyzer:
                 avg_latency = float(array.mean())
                 std_latency = float(array.std())
                 if refused:
-                    # Item 57 — percentiles withheld. Left at 0.0 to keep the
-                    # dataclass numeric, and `percentiles_refused` marks them
-                    # so no consumer reads a withheld value as a measurement.
-                    median_latency = p95 = p99 = 0.0
+                    # Item 57 — percentiles withheld. NaN keeps the dataclass
+                    # numeric, and `percentiles_refused` says why.
+                    median_latency = p95 = p99 = float("nan")
                 else:
                     median_latency = float(np.median(array))
                     p95 = float(np.percentile(array, 95))
@@ -675,9 +674,9 @@ class SSLAnalyzer:
                     else 0.0
                 )
             else:
-                min_latency = max_latency = avg_latency = 0.0
-                median_latency = std_latency = p95 = p99 = 0.0
-                jitter = consistency = 0.0
+                min_latency = max_latency = avg_latency = float("nan")
+                median_latency = std_latency = p95 = p99 = float("nan")
+                jitter = consistency = float("nan")
 
             measured = group[measured_mask]
 
@@ -701,8 +700,8 @@ class SSLAnalyzer:
             cert_count = int(measured["has_certificate"].astype(bool).sum())
 
             # --- 0.6.3: each rate and average is taken over the rows that have a
-            # value. A metric without any is recorded here, so no threshold is
-            # evaluated against the 0.0 left in its field.
+            # value. A metric without any is recorded here, so a threshold on it
+            # fails with the reason.
             rate_series: Dict[str, "pd.Series[Any]"] = {
                 "tls13_rate": measured["tls13"],
                 "deprecated_tls_rate": measured["tls_deprecated"],

@@ -545,7 +545,7 @@ net-benchmark dns benchmark \
 
 ```bash
 # Test new DNS provider before switching
-# (--use-defaults would OVERRIDE --resolvers, so pass --domains instead)
+# (--use-defaults cannot be combined with --resolvers, so pass --domains too)
 # (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
   --resolvers dns-providers.json \
