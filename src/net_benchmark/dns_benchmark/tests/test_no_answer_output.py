@@ -105,6 +105,12 @@ def test_to_json_writes_null_for_non_finite():
     assert data["nan"] != data["nan"]
 
 
+def test_to_json_indents_unless_told_not_to():
+    data = {"nan": float("nan"), "rows": [1, 2]}
+    assert to_json(data) == json.dumps({"nan": None, "rows": [1, 2]}, indent=2)
+    assert to_json(data, indent=None) == '{"nan": null, "rows": [1, 2]}'
+
+
 # Monitoring
 class FakeClock:
     """Time moves only when the command sleeps, so the check count is exact."""

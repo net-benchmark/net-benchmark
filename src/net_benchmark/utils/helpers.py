@@ -54,13 +54,17 @@ def _null_non_finite(value: Any) -> Any:
     return value
 
 
-def to_json(data: Any, default: Optional[Callable[[Any], Any]] = None) -> str:
+def to_json(
+    data: Any,
+    default: Optional[Callable[[Any], Any]] = None,
+    indent: Optional[int] = 2,
+) -> str:
     """--- 0.6.3: serialize an export as valid JSON, with null for missing numbers.
 
     json.dump() writes NaN and Infinity as bare words, which are not JSON and
     which strict parsers reject. ``default`` is json.dumps()' own argument, for
-    objects it cannot serialize.
+    objects it cannot serialize. ``indent=None`` puts everything on one line.
     """
     return json.dumps(
-        _null_non_finite(data), indent=2, allow_nan=False, default=default
+        _null_non_finite(data), indent=indent, allow_nan=False, default=default
     )

@@ -1,7 +1,8 @@
 """Output of the HTTP commands for a target that never responded.
 
-HTTPAnalyzer reports NaN latency for such a target. These tests stub only the
-engines and run the real analyzer and exporters, so they receive a real NaN.
+HTTPAnalyzer reports NaN latency for such a target, and a NaN standard deviation
+for a single response. These tests stub only the engines and run the real
+analyzer and exporters, so they receive a real NaN.
 """
 
 import csv
@@ -160,21 +161,25 @@ def test_compare_json_with_one_dead_target(tmp_path):
 
 
 # http load-test
-def summarize(results, **kwargs):
+def summarize(results, offsets=None, **kwargs):
+    """``offsets``: when each result completed, in seconds; default one a second."""
+    offsets = offsets or [float(i) for i in range(len(results))]
     return _summarize(
         mode=LoadTestMode.THROUGHPUT,
         target=results[0].target,
         duration_s=2.0,
-        timed_results=[_TimedResult(r, float(i)) for i, r in enumerate(results)],
+        timed_results=[
+            _TimedResult(r, at) for r, at in zip(results, offsets, strict=True)
+        ],
         target_rps=None,
         connections_opened=1,
         **kwargs,
     )
 
 
-def run_load_test(results, tmp_path, *extra):
+def run_load_test(results, tmp_path, *extra, offsets=None):
     """Run `http load-test`; the stub engine reports each interval it made."""
-    summary = summarize(results)
+    summary = summarize(results, offsets)
 
     def make_engine(*args, on_interval=None, **kwargs):
         async def run_throughput(*args, **kwargs):
@@ -260,6 +265,57 @@ def test_json_bundle_of_a_dead_worker_can_be_merged(tmp_path):
     assert list(merged.glob("*.json"))
     for path in merged.glob("*.json"):
         strict_json(path.read_text(encoding="utf-8"))
+
+
+# http load-test --emit-summary
+def emit_summary(tmp_path, destination):
+    """Second 0 has two requests, second 1 a single one, so no deviation."""
+    results = [request(LIVE), request(LIVE, total_ms=40.0), request(LIVE)]
+    return run_load_test(
+        results,
+        tmp_path / "unused",
+        *["--formats", "", "--emit-summary", str(destination), "--quiet"],
+        offsets=[0.2, 0.6, 1.2],
+    )
+
+
+def deviations(summaries):
+    (summary,) = summaries
+    return [interval["stats"]["std_latency"] for interval in summary["intervals"]]
+
+
+def test_emit_summary_to_stdout_is_one_line_of_valid_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_BANNER", "1")
+    output = emit_summary(tmp_path, "-")
+    assert output.endswith("\n") and output.count("\n") == 1
+    assert deviations(strict_json(output)) == [pytest.approx(14.142, abs=1e-3), None]
+
+
+def test_emit_summary_file_is_valid_json_and_can_be_merged(tmp_path):
+    """Also with the file of an earlier version, which holds NaN."""
+    new, old = tmp_path / "new.json", tmp_path / "old.json"
+    emit_summary(tmp_path, new)
+    text = new.read_text(encoding="utf-8")
+    assert "\n" not in text
+    payload = strict_json(text)
+    assert deviations(payload) == [pytest.approx(14.142, abs=1e-3), None]
+
+    payload[0]["intervals"][1]["stats"]["std_latency"] = math.nan
+    old.write_text(json.dumps(payload), encoding="utf-8")
+    assert "NaN" in old.read_text(encoding="utf-8")
+
+    for nodes in ([new], [old], [new, old]):
+        merged = tmp_path / "-".join(node.stem for node in nodes)
+        result = CliRunner().invoke(
+            cli,
+            ["http", "merge-load-test", *map(str, nodes), "-o", str(merged)]
+            + ["--formats", "json"],
+        )
+        assert result.exit_code == 0, result.output
+        assert_no_nan(result.output)
+        (json_file,) = merged.glob("*.json")
+        (target,) = strict_json(json_file.read_text(encoding="utf-8"))["targets"]
+        assert target["stats"]["total_requests"] == 3 * len(nodes)
 
 
 def test_from_dict_reads_null_as_nan():
