@@ -532,7 +532,7 @@ net-benchmark dns benchmark \
 
 ```bash
 # 在切换 DNS 服务商前测试新旧解析器
-# （--use-defaults 会覆盖 --resolvers，因此改用 --domains）
+# （--use-defaults 不能与 --resolvers 同时使用，因此还需指定 --domains）
 # （dns-providers.json 同时列出当前和新的解析器）
 net-benchmark dns benchmark \
   --resolvers dns-providers.json \
