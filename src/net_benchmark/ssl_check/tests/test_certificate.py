@@ -75,6 +75,28 @@ def _der_at(
     return certificate.public_bytes(Encoding.DER)
 
 
+def _der_span(not_before: datetime.datetime, span: datetime.timedelta) -> bytes:
+    """--- 0.6.3: a certificate with exactly `span` between its timestamps.
+
+    `make_cert` takes whole days only, and the lifetime boundaries are one
+    second wide.
+    """
+    key = make_key("ec")
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "span.test")])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_before + span)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("span.test")]), False)
+        .sign(key, hashes.SHA256())
+    )
+    return certificate.public_bytes(Encoding.DER)
+
+
 class TestHostnameMatching:
     """Item 11 - RFC 6125 wildcard rules, not fnmatch and not CN fallback."""
 
@@ -269,15 +291,80 @@ class TestLifetimeAudit:
         assert info.lifetime is not None
         assert info.lifetime.verdict is LifetimeVerdict.COMPLIANT
 
-    def test_exactly_at_cap_is_compliant(self, tmp_path: Path) -> None:
-        """The CA/B validity period is inclusive of the cap; only EXCEEDING it
-        is a violation, matching how zlint implements the same check."""
+    def test_exactly_at_cap_is_non_compliant(self, tmp_path: Path) -> None:
+        """--- 0.6.3: notAfter is part of the validity period, so timestamps
+        exactly 200 days apart are 200 days and one second: 201 days."""
         nb = datetime.datetime(2026, 4, 1, tzinfo=UTC)
         now = datetime.datetime(2026, 5, 1, tzinfo=UTC)
         der = _der_at(tmp_path, validity_days=200, not_before=nb, filename_hint="b")
         info = parse_certificate(der, now=now)
         assert info.lifetime is not None
+        assert info.lifetime.verdict is LifetimeVerdict.NON_COMPLIANT
+        assert info.lifetime.lifetime_days == 201
+        assert info.lifetime.detail is not None
+        assert "201 days exceeds the 200-day cap" in info.lifetime.detail
+
+    def test_one_second_under_cap_is_compliant(self) -> None:
+        """--- 0.6.3: the longest certificate the cap allows."""
+        nb = datetime.datetime(2026, 7, 1, tzinfo=UTC)
+        span = datetime.timedelta(days=200) - datetime.timedelta(seconds=1)
+        info = parse_certificate(
+            _der_span(not_before=nb, span=span),
+            now=datetime.datetime(2026, 8, 1, tzinfo=UTC),
+        )
+        assert info.lifetime is not None
         assert info.lifetime.verdict is LifetimeVerdict.COMPLIANT
+        assert info.lifetime.lifetime_days == 200
+
+    @pytest.mark.parametrize(
+        "short_by_seconds,verdict",
+        [
+            (0, LifetimeVerdict.FAILS_AT_NEXT_RENEWAL),
+            (1, LifetimeVerdict.COMPLIANT),
+        ],
+    )
+    def test_next_cap_boundary(
+        self, short_by_seconds: int, verdict: LifetimeVerdict
+    ) -> None:
+        """--- 0.6.3: the 100-day cap of 2027-03-15 has the same boundary."""
+        nb = datetime.datetime(2027, 1, 1, tzinfo=UTC)
+        span = datetime.timedelta(days=100) - datetime.timedelta(
+            seconds=short_by_seconds
+        )
+        info = parse_certificate(_der_span(not_before=nb, span=span), now=nb)
+        assert info.lifetime is not None
+        assert info.lifetime.next_cap_days == 100
+        assert info.lifetime.verdict is verdict
+
+    @pytest.mark.parametrize("short_by_seconds,short_lived", [(0, False), (1, True)])
+    def test_short_lived_boundary(
+        self, short_by_seconds: int, short_lived: bool
+    ) -> None:
+        """--- 0.6.3: short-lived means 604,800 seconds or less, inclusive."""
+        nb = datetime.datetime(2026, 4, 1, tzinfo=UTC)
+        span = datetime.timedelta(days=7) - datetime.timedelta(seconds=short_by_seconds)
+        info = parse_certificate(_der_span(not_before=nb, span=span), now=nb)
+        assert info.lifetime is not None
+        assert info.lifetime.short_lived_threshold_days == 7
+        assert info.lifetime.short_lived is short_lived
+
+    @pytest.mark.parametrize(
+        "span,expected",
+        [
+            (datetime.timedelta(0), 1),
+            (datetime.timedelta(days=90, seconds=-1), 90),
+            (datetime.timedelta(days=90), 91),
+            (datetime.timedelta(days=47, hours=12), 48),
+        ],
+    )
+    def test_lifetime_days_rounds_up(
+        self, span: datetime.timedelta, expected: int
+    ) -> None:
+        """--- 0.6.3: a started day counts as a day."""
+        nb = datetime.datetime(2026, 4, 1, tzinfo=UTC)
+        info = parse_certificate(_der_span(not_before=nb, span=span), now=nb)
+        assert info.lifetime is not None
+        assert info.lifetime.lifetime_days == expected
 
     def test_over_cap_is_non_compliant(self, tmp_path: Path) -> None:
         nb = datetime.datetime(2026, 4, 1, tzinfo=UTC)
