@@ -116,6 +116,13 @@ cd net-benchmark
 pip install -e .
 ```
 
+### 验证发布版本
+
+从 0.6.3 开始，每个版本都提供带签名的校验和、SBOM、全部依赖的许可证清单，以及带签名的容器镜像。
+
+- [验证发布版本](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html)（英文）：用于安全审查或采购审查
+- [从源码构建并建立内部镜像源](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html)（英文）：适用于不从 PyPI 或 Docker Hub 安装的网络环境
+
 ### 验证安装
 
 ```bash
@@ -137,6 +144,23 @@ net-benchmark dns benchmark --use-defaults --formats csv,excel
 # HTTP 基准测试快速体验
 net-benchmark http benchmark --use-defaults --formats csv,excel
 ```
+
+> [!WARNING]
+> **不加 `--threshold` 时，即使所有请求都失败，退出码仍然是 `0`。**
+> `--assert` 不会改变这一点：它只记录结果。在 CI 中请始终至少使用一个 `--threshold`。
+
+```bash
+# 该端口没有服务在监听，所以所有请求都会失败
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv
+echo $?   # 0
+
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv \
+  --threshold 'success_rate>=99'
+echo $?   # 1
+```
+
+`dns` 目前还没有 `--threshold`：即使所有查询都失败，退出码也是 `0`。
+所有命令及其退出码见 [Exit codes](https://net-benchmark.readthedocs.io/en/latest/guides/automation-ci.html#exit-codes)（英文）。
 
 ---
 
@@ -1362,6 +1386,8 @@ net-benchmark http benchmark --use-defaults
 
 结果会自动保存到 `./benchmark_results/`，包含汇总 CSV、详细原始数据，以及可选的 PDF/Excel 报告。
 
+在 CI 中请加上 `--threshold`：否则即使所有请求都失败，退出码仍然是 `0`。参见[第一次运行](#第一次运行)。
+
 ```bash
 # 首次运行推荐
 net-benchmark http benchmark --use-defaults --formats csv,excel
@@ -2089,7 +2115,7 @@ net-benchmark 帮助你：
 - 🏅 **依据已发布评分标准评级** — 依据 SSL Labs 自身的 Server Rating Guide 以及 Server Side TLS（TLSRef，原 Mozilla）指南评分，均对照其当前实际发布的文档评分，而非近似值
 - 🔬 **证书透明度、Lint 检查与指纹识别** — SCT/日志信任状态、CA/Browser Forum Baseline Requirements 的 Lint 检查（`[lint]` extra）、JARM 服务器指纹识别、真实浏览器客户端模拟
 - 📬 **显式检查 STARTTLS** — 支持 SMTP、IMAP、POP3、FTP、LDAP，并可为非标准端口指定协议
-- 🚦 **在 CI 中按策略设置门槛** — `--threshold` 可针对每个目标，在证书即将过期、主机名不匹配、密码套件/分组不符合预期或使用弃用版本时使构建失败
+- 🚦 **在 CI 中按策略设置门槛** — `--threshold` 可针对每个目标，在证书即将过期、主机名不匹配、密码套件/分组不符合预期或使用弃用版本时使构建失败。使用 `--expected-cipher` 等策略选项时，请加上 `--threshold 'success_rate>=100'`
 
 ##### 适用人群
 
@@ -2112,8 +2138,9 @@ net-benchmark ssl check \
   --formats csv,excel
 ```
 
-结果保存在 `./benchmark_results/`——非零退出码表示某个 `--threshold`
-未通过，这也是它可以作为 CI 步骤使用的原因。
+结果保存在 `./benchmark_results/`。退出码 `1` 表示某个 `--threshold` 未通过，因此可以直接用作
+CI 步骤。不加 `--threshold` 时，即使没有任何目标响应，退出码也是 `0`。`--expected-issuer`
+等策略选项只有与 `--threshold 'success_rate>=100'` 一起使用时，才会使构建失败。
 
 ---
 

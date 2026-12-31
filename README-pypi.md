@@ -186,6 +186,16 @@ fingerprinting, and more. Full documentation: [SSL Check guide](https://net-benc
 
 ---
 
+## verify a release
+
+from 0.6.3 on, every release has signed checksums, an sbom, a list of all dependency
+licences, and signed container images.
+
+- [verify a release](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html): the checks for a security or procurement review
+- [build from source and mirror internally](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html): for networks that do not install from pypi or docker hub
+
+---
+
 ## links
 
 - documentation: [net-benchmark](https://net-benchmark.readthedocs.io/en/latest/)
