@@ -126,13 +126,38 @@ jobs:
 
 | Code | Meaning |
 |---|---|
-| `0` | Success — and every configured `--threshold` passed |
-| `1` | Runtime error, or a `--threshold` failed |
-| `2` | Invalid arguments |
+| `0` | The command ran to the end and no `--threshold` failed. **It does not mean that the targets answered** |
+| `1` | A `--threshold` failed, or the command stopped on an unexpected error |
+| `2` | The command itself is wrong: an unknown option, a bad value, or something required is missing |
 
-**`--assert` does not affect the exit code.** It's a per-target reporting
-annotation — it shows up in the output, but a failed assertion does not
-make the process exit non-zero. `--threshold` is the actual CI gate:
+What that means for each command:
+
+| Command | Exits `0` even if | Exits `1` if |
+|---|---|---|
+| `dns benchmark`, `dns top`, `dns compare` | every query failed | unexpected error only |
+| `dns monitoring` | it raised alerts | unexpected error only |
+| `dns list-defaults`, `list-resolvers`, `list-domains`, `list-categories`, `generate-config` | — | unexpected error only |
+| `http benchmark`, `http load-test` | every request failed, when there is no `--threshold` | a `--threshold` failed for at least one target |
+| `http top`, `http compare` | every request failed | unexpected error only |
+| `http monitoring` | it raised alerts | unexpected error only |
+| `http merge-load-test` | the merged runs had failures, when there is no `--threshold` | a `--threshold` failed for at least one target |
+| `ssl check` | no target answered, or a certificate has expired, when there is no `--threshold` | a `--threshold` failed for at least one target |
+
+Two cases of `2` and `1` that are easy to mix up:
+
+- `http merge-load-test` also exits `2` when a file cannot be read, or when the
+  files do not belong to the same run.
+- An `--output` folder that cannot be created is `2` in `dns`, and `1` in `http` and
+  `ssl`.
+
+**`dns` has no `--threshold` yet.** Every `dns` command exits `0` even if every query
+fails, so it cannot fail a CI job for you. Check the exported CSV or JSON in your own
+script.
+
+**`--threshold` is the gate.** `http benchmark`, `http load-test`,
+`http merge-load-test` and `ssl check` have it. Each target is judged on its own, and
+one failure is enough for `1`. A metric that could not be measured also fails:
+`p95_latency<500` exits `1` for a target that never answers.
 
 ```bash
 net-benchmark http benchmark \
@@ -143,10 +168,32 @@ net-benchmark http benchmark \
   --formats csv
 ```
 
-A run against a target that never responds still exits `0` if no
-`--threshold` is set — there's nothing to fail. Always pair a CI
-invocation with at least one `--threshold`; treat `--assert` as
-informational only.
+These do **not** change the exit code:
+
+- **`--assert`** in `http benchmark`. The result goes into the raw CSV and the JSON
+  file, not on the screen.
+- **The policy options of `ssl check`** when used alone, such as `--expected-issuer` or
+  `--min-days-remaining`. They only mark the target as non-compliant in the results. To
+  fail a job, add `--threshold 'success_rate>=100'`:
+
+  ```bash
+  net-benchmark ssl check --targets example.com --expected-issuer Nobody
+  echo $?   # 0
+
+  net-benchmark ssl check --targets example.com --expected-issuer Nobody \
+    --threshold 'success_rate>=100'
+  echo $?   # 1
+  ```
+
+  For `ssl check`, `success_rate` is the share of compliant results. It also fails on
+  what is checked without any option: an expired certificate, a wrong host name, a weak
+  key or signature, or TLS 1.1 and older. `--require-valid-chain` needs `--verify-chain`.
+  `--check-revocation` does not fail a target when the revocation list cannot be
+  reached.
+- **A PDF that cannot be written**, for example without the `pdf` extra. You see a
+  message and the run goes on.
+- **Ctrl-C** (SIGINT). An interrupted run exits `0`, even with a `--threshold`: it
+  stops before the thresholds are checked. Only `http top` exits `1`.
 
 ---
 

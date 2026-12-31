@@ -123,6 +123,14 @@ cd net-benchmark
 pip install -e .
 ```
 
+### Verifica di una release
+
+A partire dalla 0.6.3, ogni release ha checksum firmati, un SBOM, l'elenco delle licenze
+di tutte le dipendenze e immagini container firmate.
+
+- [Verificare una release](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html) (in inglese): i controlli per una revisione di sicurezza o per l'ufficio acquisti
+- [Compilare dai sorgenti e creare un mirror interno](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html) (in inglese): per le reti che non installano da PyPI o Docker Hub
+
 ### Verifica dell'installazione
 
 ```bash
@@ -144,6 +152,24 @@ net-benchmark dns benchmark --use-defaults --formats csv,excel
 # HTTP test with defaults
 net-benchmark http benchmark --use-defaults --formats csv,excel
 ```
+
+> [!WARNING]
+> **Senza `--threshold`, il comando esce con `0` anche se tutte le richieste sono
+> fallite.** `--assert` non cambia nulla: registra solo il risultato. In CI usa sempre
+> almeno un `--threshold`.
+
+```bash
+# Nessun servizio è in ascolto su questa porta: tutte le richieste falliscono
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv
+echo $?   # 0
+
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv \
+  --threshold 'success_rate>=99'
+echo $?   # 1
+```
+
+`dns` non ha ancora `--threshold`: esce con `0` anche se tutte le query falliscono.
+Tutti i comandi e i loro codici di uscita: [Exit codes](https://net-benchmark.readthedocs.io/en/latest/guides/automation-ci.html#exit-codes) (in inglese).
 
 ---
 
@@ -1373,6 +1399,9 @@ net-benchmark http benchmark --use-defaults
 
 I risultati vengono salvati automaticamente in `./benchmark_results/` con un CSV riepilogativo, i dati grezzi di dettaglio e report PDF/Excel opzionali.
 
+In CI aggiungi un `--threshold`: senza, il codice di uscita è `0` anche se tutte le
+richieste sono fallite. Vedi [Prima esecuzione](#prima-esecuzione).
+
 ```bash
 # First‑run recommendations
 net-benchmark http benchmark --use-defaults --formats csv,excel
@@ -2129,7 +2158,7 @@ net-benchmark ti aiuta a:
 - 🏅 **Valutare secondo rubriche pubblicate** — la Server Rating Guide di SSL Labs e le linee guida Server Side TLS (TLSRef, ex Mozilla), entrambe valutate contro i documenti effettivamente pubblicati oggi, non un'approssimazione
 - 🔬 **Certificate Transparency, linting e fingerprinting** — stato di fiducia SCT/log, linting CA/Browser Forum Baseline Requirements (extra `[lint]`), fingerprinting server JARM, simulazione di client browser reali
 - 📬 **Controllare STARTTLS esplicitamente** — SMTP, IMAP, POP3, FTP, LDAP, con un override per porte non standard
-- 🚦 **Bloccare la CI in base alla policy** — `--threshold` fa fallire la build per target su un certificato in scadenza, un mismatch di hostname, un cipher/gruppo inatteso o una versione obsoleta
+- 🚦 **Bloccare la CI in base alla policy** — `--threshold` fa fallire la build per target su un certificato in scadenza, un mismatch di hostname, un cipher/gruppo inatteso o una versione obsoleta. Con le opzioni di policy come `--expected-cipher`, usa `--threshold 'success_rate>=100'`
 
 ##### Ideale per
 
@@ -2152,9 +2181,11 @@ net-benchmark ssl check \
   --formats csv,excel
 ```
 
-I risultati vengono salvati in `./benchmark_results/` — un codice di uscita
-diverso da zero indica che una `--threshold` non è stata rispettata, ed è
-proprio questo che rende il comando utilizzabile come step in CI.
+I risultati vengono salvati in `./benchmark_results/`. Il codice di uscita `1` indica che
+una `--threshold` non è stata rispettata, ed è questo che rende il comando utilizzabile
+come passo di CI. Senza `--threshold` il codice è `0` anche se nessun target ha risposto.
+Le opzioni di policy come `--expected-issuer` fanno fallire la build solo insieme a
+`--threshold 'success_rate>=100'`.
 
 ---
 

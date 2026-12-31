@@ -123,6 +123,14 @@ cd net-benchmark
 pip install -e .
 ```
 
+### Verify a Release
+
+From 0.6.3 on, every release has signed checksums, an SBOM, a list of all dependency
+licences, and signed container images.
+
+- [Verify a release](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html): the checks for a security or procurement review
+- [Build from source and mirror internally](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html): for networks that do not install from PyPI or Docker Hub
+
 ### Verify Installation
 
 ```bash
@@ -146,6 +154,24 @@ net-benchmark dns benchmark --use-defaults --formats csv,excel
 # HTTP test with defaults
 net-benchmark http benchmark --use-defaults --formats csv,excel
 ```
+
+> [!WARNING]
+> **Without `--threshold`, a run exits `0` even if every request failed.**
+> `--assert` does not change that: it only records the result. In CI, always pass
+> at least one `--threshold`.
+
+```bash
+# Nothing listens on this port, so every request fails
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv
+echo $?   # 0
+
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv \
+  --threshold 'success_rate>=99'
+echo $?   # 1
+```
+
+`dns` has no `--threshold` yet: it exits `0` even if every query fails. Every command
+and its exit codes: [Exit codes](https://net-benchmark.readthedocs.io/en/latest/guides/automation-ci.html#exit-codes).
 
 ---
 
@@ -1376,6 +1402,9 @@ net-benchmark http benchmark --use-defaults
 
 Results are automatically saved to `./benchmark_results/` with summary CSV, detailed raw data, and optional PDF/Excel reports.
 
+For CI, add a `--threshold`: without one the exit code is `0` even if every request
+failed. See [First Run](#first-run).
+
 ```bash
 # First‑run recommendations
 net-benchmark http benchmark --use-defaults --formats csv,excel
@@ -2131,7 +2160,7 @@ net-benchmark helps you:
 - 🏅 **Grade against published rubrics** — SSL Labs' own Server Rating Guide and the Server Side TLS (TLSRef, formerly Mozilla) guidelines, both scored against their actual current published documents, not an approximation
 - 🔬 **Certificate Transparency, linting, and fingerprinting** — SCT/log trust status, CA/Browser Forum Baseline Requirements linting (`[lint]` extra), JARM server fingerprinting, real-browser client simulation
 - 📬 **Check STARTTLS explicitly** — SMTP, IMAP, POP3, FTP, LDAP, with an override for non-standard ports
-- 🚦 **Gate CI on policy** — `--threshold` fails the build on an expiring certificate, a hostname mismatch, an unexpected cipher/group, or a deprecated version, per target
+- 🚦 **Gate CI on policy** — `--threshold` fails the build on an expiring certificate, a hostname mismatch, an unexpected cipher/group, or a deprecated version, per target. With policy options such as `--expected-cipher`, use `--threshold 'success_rate>=100'`
 
 ##### Perfect For
 
@@ -2154,8 +2183,10 @@ net-benchmark ssl check \
   --formats csv,excel
 ```
 
-Results are saved to `./benchmark_results/` — a non-zero exit code means a
-`--threshold` failed, which is what makes this usable as a CI step.
+Results are saved to `./benchmark_results/`. Exit code `1` means that a `--threshold`
+failed, which is what makes this usable as a CI step. Without a `--threshold` the exit
+code is `0` even if no target answered. Policy options such as `--expected-issuer` fail
+the build only together with `--threshold 'success_rate>=100'`.
 
 ---
 
