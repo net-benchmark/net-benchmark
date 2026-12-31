@@ -654,6 +654,8 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     else None
                 ),
                 "error_message": result.error_message,
+                # --- 0.6.3: last, so that the position of no other column moves.
+                "deprecated_tls_supported": result.deprecated_tls_supported,
             }
         )
     return rows

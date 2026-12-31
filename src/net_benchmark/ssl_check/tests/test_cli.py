@@ -265,10 +265,16 @@ class TestBasicInvocation:
         assert result.exit_code == 0, result.output
         assert {t.port for t in mock_check_targets} == {8443}
 
-    def test_empty_ports_value_falls_back_to_443(
-        self, runner: CliRunner, mock_check_targets: List[SSLTarget], tmp_path: Path
+    # --- 0.6.3: an empty list checked port 443 instead, so a gate passed for
+    # ports that nobody looked at.
+    @pytest.mark.parametrize("ports", ["", " ", ",,"])
+    def test_empty_ports_value_exits_2(
+        self,
+        runner: CliRunner,
+        mock_check_targets: List[SSLTarget],
+        tmp_path: Path,
+        ports: str,
     ) -> None:
-        """--ports "," parses to no usable entries, not a crash."""
         result = runner.invoke(
             ssl_group,
             [
@@ -276,14 +282,15 @@ class TestBasicInvocation:
                 "--targets",
                 "example.test",
                 "--ports",
-                ",,",
+                ports,
                 "--output",
                 str(tmp_path),
                 "--quiet",
             ],
         )
-        assert result.exit_code == 0, result.output
-        assert {t.port for t in mock_check_targets} == {443}
+        assert result.exit_code == 2, result.output
+        assert "--ports is empty" in result.output
+        assert mock_check_targets == []
 
 
 class TestOptionValidationErrors:

@@ -105,6 +105,8 @@ from net_benchmark.ssl_check.enumeration import (
     EnumerationResult,
     detect_cipher_preference,
     enumerate_protocol,
+    legacy_probe_config,
+    probe_deprecated_tls,
 )
 from net_benchmark.ssl_check.grading import GradeResult, grade_certificate
 from net_benchmark.ssl_check.handshake import (
@@ -265,7 +267,9 @@ class TargetManager:
                 entries = cls._parse_inline(raw)
 
         scan_ports = tuple(ports) if ports else (443,)
-        resolve_map = resolve_map or {}
+        # --- 0.6.3: host names are case-insensitive, and a URL target is always
+        # lowercase, so pins are looked up in lowercase.
+        pins = {key.lower(): ip for key, ip in (resolve_map or {}).items()}
 
         targets: List[SSLTarget] = []
         seen: Set[Tuple[str, int]] = set()
@@ -282,8 +286,8 @@ class TargetManager:
                         host=host,
                         port=port,
                         starttls=starttls_for_port(port),
-                        pinned_ip=resolve_map.get(f"{host}:{port}")
-                        or resolve_map.get(host),
+                        pinned_ip=pins.get(f"{host}:{port}".lower())
+                        or pins.get(host.lower()),
                     )
                 )
 
@@ -382,6 +386,24 @@ def parse_resolve_flags(values: Iterable[str]) -> Dict[str, str]:
     return resolve_map
 
 
+def unused_resolve_flags(
+    values: Iterable[str], targets: Iterable[SSLTarget]
+) -> List[str]:
+    """--- 0.6.3: the `--resolve` values that pin none of `targets`.
+
+    Such a pin names another host, or a second pin for the same host and port
+    won. The target is then checked at another address than the one asked for.
+    """
+    pinned = {(t.host.lower(), t.pinned_ip) for t in targets}
+    unused: List[str] = []
+    for value in values:
+        host, _, rest = value.partition(":")
+        ip = rest.partition(":")[2]
+        if (host.lower(), ip) not in pinned:
+            unused.append(value)
+    return unused
+
+
 # ---------------------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------------------
@@ -443,6 +465,12 @@ class SSLResult:
     # --- negotiated (items 33, 34, 35) ---
     tls_version: TLSVersion = TLSVersion.UNKNOWN
     tls_version_deprecated: bool = False
+    # --- 0.6.3: whether the server accepts TLS 1.0 or 1.1 at all, whatever this
+    # handshake negotiated. Known only after --enumerate-protocol,
+    # --deep-introspection or SSLCheckEngine(check_deprecated_tls=True); None
+    # with an error means that it was looked for and could not be determined.
+    deprecated_tls_supported: Optional[bool] = None
+    deprecated_tls_error: Optional[str] = None
     cipher_name: Optional[str] = None
     cipher_protocol: Optional[str] = None
     cipher_bits: Optional[int] = None
@@ -618,6 +646,8 @@ class SSLResult:
             ),
             "tls_version": self.tls_version.value,
             "tls_version_deprecated": self.tls_version_deprecated,
+            "deprecated_tls_supported": self.deprecated_tls_supported,
+            "deprecated_tls_error": self.deprecated_tls_error,
             "cipher_name": self.cipher_name,
             "cipher_protocol": self.cipher_protocol,
             "cipher_bits": self.cipher_bits,
@@ -898,6 +928,10 @@ class SSLCheckEngine:
         # --- TLS 1.3 0-RTT timing (0.6.2 item 11) --------------------------
         measure_zero_rtt: bool = False,
         zero_rtt_timeout: float = 10.0,
+        # --- 0.6.3: one more handshake per target, offering TLS 1.0 and 1.1
+        # only. A normal handshake negotiates the newest version, so it cannot
+        # show that an old one is still enabled.
+        check_deprecated_tls: bool = False,
     ) -> None:
         self.max_concurrent = max_concurrent
         self.connect_timeout = connect_timeout
@@ -959,6 +993,7 @@ class SSLCheckEngine:
         self.san_audit_timeout = san_audit_timeout
         self.measure_zero_rtt = measure_zero_rtt
         self.zero_rtt_timeout = zero_rtt_timeout
+        self.check_deprecated_tls = check_deprecated_tls
 
         # Lazily created inside a running loop, matching DNSQueryEngine — an
         # asyncio.Semaphore constructed at import time binds to whichever loop
@@ -1200,6 +1235,10 @@ class SSLCheckEngine:
             probe = await self._probe_with_retry(target, context)
             attempt = max(attempt, probe[1])
             handshake = probe[0]
+            if index == 0:
+                legacy = await self._probe_legacy_only(target, handshake)
+                if legacy is not None:
+                    context, handshake = legacy
             last = handshake
             if handshake.status is HandshakeStatus.OK and (
                 handshake.handshake_ms is not None
@@ -1348,6 +1387,8 @@ class SSLCheckEngine:
                 target.host, target.port, timeout=self.jarm_timeout
             )
 
+        await self._apply_deprecated_tls(target, result)
+
         # --- SSL Labs-style grade (0.6.2 items 20-21) ---------------------
         # Last, deliberately: scores whatever chain_audit/revocation_audit/
         # enumeration/deep_introspection above already populated on this
@@ -1390,6 +1431,74 @@ class SSLCheckEngine:
 
         await self._update_progress()
         return result
+
+    async def _probe_legacy_only(
+        self, target: SSLTarget, handshake: HandshakeResult
+    ) -> Optional[Tuple[ssl.SSLContext, HandshakeResult]]:
+        """--- 0.6.3: reach a server that speaks nothing newer than TLS 1.1.
+
+        Python's default client offers TLS 1.2 and up, so such a server is a
+        failed handshake, and neither the deprecated-version policy nor
+        --allow-deprecated-tls ever sees it. After a failure that can mean this,
+        offer TLS 1.0 and up once.
+
+        Used only if TLS 1.0 or 1.1 was negotiated. With anything newer, the
+        first handshake failed for another reason, and that is the result to
+        report. A version range set by the caller is never widened.
+        """
+        if (
+            handshake.status
+            not in (HandshakeStatus.TLS_ERROR, HandshakeStatus.PEER_CLOSED)
+            or self.min_version is not None
+            or self.max_version is not None
+        ):
+            return None
+        config = legacy_probe_config(self._probe_config(target))
+        try:
+            context = build_client_context(config)
+        except (ssl.SSLError, ValueError):
+            # The local OpenSSL cannot offer these versions.
+            return None
+        retry = await probe_tls(
+            target.host,
+            target.port,
+            starttls=target.starttls,
+            config=config,
+            context=context,
+        )
+        if retry.status is HandshakeStatus.OK and retry.tls_version.is_deprecated:
+            return context, retry
+        return None
+
+    async def _apply_deprecated_tls(self, target: SSLTarget, result: SSLResult) -> None:
+        """--- 0.6.3: set `deprecated_tls_supported` from what already ran, or
+        from one handshake of its own with `check_deprecated_tls`."""
+        if not result.measured:
+            return
+        if result.tls_version_deprecated:
+            result.deprecated_tls_supported = True
+            return
+
+        deep = result.deep_introspection
+        if deep is not None and deep.versions is not None and deep.versions.versions:
+            result.deprecated_tls_supported = any(
+                version in ("TLS 1.0", "TLS 1.1") for version in deep.versions.versions
+            )
+        if result.deprecated_tls_supported is None and result.enumeration is not None:
+            (
+                result.deprecated_tls_supported,
+                result.deprecated_tls_error,
+            ) = result.enumeration.deprecated_tls_support()
+        elif result.deprecated_tls_supported is None and self.check_deprecated_tls:
+            (
+                result.deprecated_tls_supported,
+                result.deprecated_tls_error,
+            ) = await probe_deprecated_tls(
+                target.host,
+                target.port,
+                starttls=target.starttls,
+                base_config=self._probe_config(target),
+            )
 
     async def _check_ct_logs(self, result: SSLResult) -> CTAudit:
         assert self._http_client is not None
@@ -1948,4 +2057,5 @@ __all__ = [
     "evaluate_policy",
     "iso_timestamp",
     "parse_resolve_flags",
+    "unused_resolve_flags",
 ]

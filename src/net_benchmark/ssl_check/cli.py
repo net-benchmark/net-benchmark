@@ -16,6 +16,7 @@ output that would need its own command and its own exporters.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import replace as dataclass_replace
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from net_benchmark.ssl_check.core import (
     TargetManager,
     evaluate_policy,
     parse_resolve_flags,
+    unused_resolve_flags,
 )
 from net_benchmark.ssl_check.exporters import (
     SSLCSVExporter,
@@ -116,7 +118,9 @@ def _parse_ports(raw: Optional[str], all_ports: bool) -> List[int]:
     both are given, since an explicit list is a more specific instruction than
     a broad default and should win rather than be silently ignored.
     """
-    if raw:
+    # --- 0.6.3: `--ports "$PORTS"` with PORTS unset is a mistake to report. Only
+    # port 443 was checked, and a gate passed for ports nobody looked at.
+    if raw is not None:
         ports: List[int] = []
         for part in raw.split(","):
             part = part.strip()
@@ -126,7 +130,9 @@ def _parse_ports(raw: Optional[str], all_ports: bool) -> List[int]:
                 ports.append(int(part))
             except ValueError:
                 raise click.UsageError(f"invalid port {part!r} in --ports")
-        return ports or [443]
+        if not ports:
+            raise click.UsageError("--ports is empty. Give at least one port.")
+        return ports
     if all_ports:
         return list(DEFAULT_SCAN_PORTS)
     return [443]
@@ -145,6 +151,19 @@ def _parse_tls_version(raw: Optional[str], flag_name: str) -> Optional[TLSVersio
     raise click.UsageError(f"invalid {flag_name} {raw!r}. Use one of: {valid}")
 
 
+# --- 0.6.3: FloatRange lets NaN through, because every comparison with it is
+# False, and asyncio then crashes on it.
+def _seconds(
+    ctx: click.Context, param: click.Parameter, value: Optional[float]
+) -> Optional[float]:
+    if value is not None and math.isnan(value):
+        raise click.BadParameter(f"{value} is not a number of seconds.")
+    return value
+
+
+_SECONDS = click.FloatRange(min=0, min_open=True)
+
+
 # --- 0.6.3: options that do nothing unless another option is set
 def _reject_ignored_options(
     *,
@@ -154,6 +173,7 @@ def _reject_ignored_options(
     resolve_specs: Sequence[str],
     ports: Optional[str],
     port_list: Sequence[int],
+    expected_issuer: Optional[str],
 ) -> None:
     """Refuse an option that would be ignored in a way that lets a gate pass.
 
@@ -166,6 +186,10 @@ def _reject_ignored_options(
         raise click.UsageError(
             "--require-valid-chain requires --verify-chain: without it the "
             "chain is never checked."
+        )
+    if expected_issuer is not None and not expected_issuer.strip():
+        raise click.UsageError(
+            "--expected-issuer is empty, which every certificate matches."
         )
     if use_defaults and resolve_specs:
         raise click.UsageError(
@@ -279,24 +303,35 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 # ── transport ──
 @click.option(
     "--connect-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="TCP connect timeout (s).",
 )
 @click.option(
     "--handshake-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=15.0,
     show_default=True,
     help="TLS handshake timeout (s).",
 )
 @click.option(
     "--starttls-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=15.0,
     show_default=True,
     help="Plaintext STARTTLS negotiation timeout (s).",
 )
 @click.option(
-    "--max-concurrent", default=20, show_default=True, help="Maximum concurrent checks."
+    "--max-concurrent",
+    # --- 0.6.3: no check can start with 0, so the run never ended.
+    type=click.IntRange(min=1),
+    default=20,
+    show_default=True,
+    help="Maximum concurrent checks.",
 )
 @click.option(
     "--retries",
@@ -454,6 +489,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--chain-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each AIA certificate fetch.",
@@ -490,12 +527,16 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--ocsp-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each OCSP responder query.",
 )
 @click.option(
     "--crl-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each CRL fetch.",
@@ -568,6 +609,7 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--crypto-executor-workers",
+    type=click.IntRange(min=1),
     default=10,
     show_default=True,
     help="Thread pool size for --deep-introspection (CryptoLyzer is "
@@ -638,6 +680,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--jarm-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=20.0,
     show_default=True,
     help="Per-target timeout in seconds for --jarm.",
@@ -680,6 +724,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--zero-rtt-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Per-connection timeout in seconds for --measure-0rtt.",
@@ -829,7 +875,11 @@ def check(
         resolve_specs=resolve_specs,
         ports=ports,
         port_list=port_list,
+        expected_issuer=expected_issuer,
     )
+    # --- 0.6.3: before the first connection. A mistyped metric was reported only
+    # after the whole scan.
+    parsed_thresholds = _parse_thresholds(thresholds)
 
     # ── parse targets ───────────────────────────────────────────────────
     try:
@@ -847,6 +897,11 @@ def check(
                 targets, ports=port_list, resolve_map=resolve_map
             )
             target_list = manager.targets
+            if unused := unused_resolve_flags(resolve_specs, target_list):
+                raise click.UsageError(
+                    f"--resolve {unused[0]} is not used by any target. Check the "
+                    "host name, or remove a second pin for the same host and port."
+                )
             if not quiet:
                 click.echo(success(f"Loaded {len(target_list)} targets"))
         # --starttls overrides the per-port guess from starttls_for_port()
@@ -930,6 +985,9 @@ def check(
             san_audit_max_entries=san_audit_max_entries,
             measure_zero_rtt=measure_0rtt,
             zero_rtt_timeout=zero_rtt_timeout,
+            check_deprecated_tls=any(
+                t.metric == "deprecated_tls_rate" for t in parsed_thresholds
+            ),
         )
 
         progress_bar = None
@@ -1042,7 +1100,6 @@ def check(
             create_progress_bar(export_count, "Exporting") if not quiet else None
         )
 
-        parsed_thresholds = _parse_thresholds(thresholds)
         threshold_report: Dict[str, List[ThresholdResult]] = {}
         if parsed_thresholds:
             threshold_report = analyzer.get_thresholds_report(parsed_thresholds)
