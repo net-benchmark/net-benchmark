@@ -154,11 +154,13 @@ _VERSION_RANK = {
 
 
 def _highest_supported_version(enumeration: EnumerationResult) -> Optional[str]:
-    supported = [v for v in enumeration.versions if v.supported]
-    if not supported:
+    """--- 0.6.3: None as well when a newer version could not be tested, since
+    the highest one is then unknown."""
+    candidates = [v for v in enumeration.versions if v.supported is not False]
+    if not candidates:
         return None
-    highest = max(supported, key=lambda v: _VERSION_RANK.get(v.version, -1))
-    return highest.version.value
+    highest = max(candidates, key=lambda v: _VERSION_RANK.get(v.version, -1))
+    return highest.version.value if highest.supported else None
 
 
 # ---------------------------------------------------------------------------

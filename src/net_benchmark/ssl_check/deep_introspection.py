@@ -936,7 +936,19 @@ async def probe_client_simulation(
     a handshake with this target, per CryptoLyzer's own maintained
     per-client TLS capability data. Expensive — see the section docstring
     above; call only when explicitly requested, not as part of every scan.
+
+    --- 0.6.3: without the [crypto] extra this returns a result whose `error`
+    says so, as probe_deep_introspection does. The probe's own import would
+    raise, and the engine would report the healthy target as a TCP error.
     """
+    if deep_introspection_availability() is not DeepIntrospectionAvailability.AVAILABLE:
+        return ClientSimulationResult(
+            attempted=True,
+            error=(
+                "CryptoLyzer is not installed. Client simulation requires "
+                "the [crypto] extra: pip install 'net-benchmark[crypto]'"
+            ),
+        )
     return await _run(executor, _probe_client_simulation_sync, host, port)
 
 

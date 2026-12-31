@@ -1250,8 +1250,8 @@ class SSLCheckEngine:
         # Not gated on `result.certificate` — this runs its own independent
         # handshakes at each candidate version/cipher regardless of what the
         # primary probe above negotiated, so it stays meaningful even when
-        # the primary probe failed outright (every candidate reporting
-        # unsupported is itself the correct, honest answer then).
+        # the primary probe failed outright (a target that cannot be reached
+        # has every candidate reported as not tested).
         if self.enumerate_protocol:
             result.enumeration = await self._enumerate_protocol(target)
 

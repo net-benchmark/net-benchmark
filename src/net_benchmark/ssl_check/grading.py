@@ -184,6 +184,42 @@ def normalize_version(raw: str) -> Optional[str]:
     return None
 
 
+def untested_versions(result: "SSLResult") -> Dict[str, str]:
+    """--- 0.6.3: TLS versions the enumeration could not test, as canonical
+    version -> "SSLv3 not tested: <reason>".
+
+    Not seeing such a version is no evidence that the server lacks it. Empty when
+    CryptoLyzer's own version probe ran: it does not depend on what the local
+    OpenSSL can offer, so it covers every version.
+    """
+    if result.enumeration is None:
+        return {}
+    deep = result.deep_introspection.versions if result.deep_introspection else None
+    if deep is not None and deep.versions and deep.error is None:
+        return {}
+    return {
+        canonical: f"{v.version.value} {v.error or 'not tested'}"
+        for v in result.enumeration.versions
+        if v.supported is None
+        and (canonical := normalize_version(v.version.value)) is not None
+    }
+
+
+def untested_ciphers(result: "SSLResult") -> List[str]:
+    """--- 0.6.3: cipher suites the enumeration could not test.
+
+    Without the PSK and SRP suites some OpenSSL builds list: they need a shared
+    secret, so no scan can test them, and they are not what a grade is about.
+    """
+    if result.enumeration is None:
+        return []
+    return [
+        c.name
+        for c in result.enumeration.ciphers
+        if c.supported is None and "PSK" not in c.name and "SRP" not in c.name
+    ]
+
+
 def _protocol_score(versions: List[str]) -> Optional[Tuple[float, str, str]]:
     """Table 3 + the guide's (best + worst) / 2 algorithm. Returns
     (score, best_version, worst_version) or None if nothing normalised.
@@ -511,6 +547,16 @@ def grade_certificate(result: "SSLResult") -> GradeResult:
             v.version.value for v in result.enumeration.versions if v.supported
         )
         cipher_names.extend(c.name for c in result.enumeration.supported_ciphers)
+        # --- 0.6.3: the grade can be too good if one of these is enabled.
+        grade_result.data_gaps.extend(
+            f"{gap}; the grade does not account for it"
+            for gap in untested_versions(result).values()
+        )
+        if skipped := untested_ciphers(result):
+            grade_result.data_gaps.append(
+                f"cipher suites not tested: {', '.join(skipped)}; "
+                "the grade does not account for them"
+            )
     else:
         grade_result.data_gaps.append(
             "protocol/cipher enumeration did not run (--enumerate-protocol)"
@@ -635,6 +681,9 @@ def _apply_caps(
     )
     versions = set(inputs.protocol_versions)
     normalised_versions = {v for raw in versions if (v := normalize_version(raw))}
+    # --- 0.6.3: a "not supported" rule needs a version that was refused, not one
+    # that could not be tested.
+    untested = set(untested_versions(result))
 
     def cap_to(new_ceiling: Grade, reason: str) -> None:
         nonlocal grade
@@ -648,7 +697,7 @@ def _apply_caps(
         cap_to(Grade.F, "SSL 2.0 supported (2009c)")
 
     # 2009i / 2009k: SSL 3 as best/only protocol, or SSLv3 support at all
-    if normalised_versions and normalised_versions == {"SSL3"}:
+    if normalised_versions == {"SSL3"} and not untested:
         cap_to(Grade.F, "SSL 3.0 is the only supported protocol (2009i)")
     elif "SSL3" in normalised_versions:
         cap_to(Grade.B, "SSL 3.0 supported (2009h)")
@@ -658,6 +707,7 @@ def _apply_caps(
         normalised_versions
         and "TLS1.2" not in normalised_versions
         and "TLS1.3" not in normalised_versions
+        and not untested & {"TLS1.2", "TLS1.3"}
     ):
         cap_to(Grade.C, "TLS 1.2 not supported (2009j, supersedes 2009e)")
 
@@ -666,7 +716,7 @@ def _apply_caps(
         cap_to(Grade.B, "TLS 1.0 or TLS 1.1 supported (2009q)")
 
     # 2025r: TLS 1.3 not supported -> cap A-
-    if normalised_versions and "TLS1.3" not in normalised_versions:
+    if normalised_versions and "TLS1.3" not in normalised_versions | untested:
         cap_to(Grade.A_MINUS, "TLS 1.3 not supported (2009r)")
 
     if vulns is not None:
@@ -715,7 +765,7 @@ def _apply_caps(
         cap_to(Grade.B, "certificate chain incomplete as sent by the server (2009i)")
 
     if not any(name for name in inputs.cipher_names if _is_aead(name)):
-        if inputs.cipher_names:
+        if inputs.cipher_names and not any(map(_is_aead, untested_ciphers(result))):
             cap_to(Grade.B, "no AEAD cipher suites supported (2009p)")
 
     return grade, applied
@@ -733,5 +783,7 @@ __all__ = [
     "GradeInputs",
     "GradeResult",
     "normalize_version",
+    "untested_ciphers",
+    "untested_versions",
     "grade_certificate",
 ]

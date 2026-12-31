@@ -56,7 +56,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
-from net_benchmark.ssl_check.grading import normalize_version
+from net_benchmark.ssl_check.grading import (
+    normalize_version,
+    untested_ciphers,
+    untested_versions,
+)
 
 if TYPE_CHECKING:
     from net_benchmark.ssl_check.core import SSLResult
@@ -213,6 +217,12 @@ def evaluate_profile(
     """
     violations: List[ProfileViolation] = []
     evaluated_anything = False
+    # --- 0.6.3: neither a "missing" version nor a clean one, so named instead.
+    untested = untested_versions(result)
+    not_evaluated = [f"tls_versions — {gap}" for gap in untested.values()]
+    if skipped := untested_ciphers(result):
+        not_evaluated.append(f"ciphers — not tested: {', '.join(skipped)}")
+    not_evaluated.extend(_NOT_EVALUATED)
 
     # --- TLS versions ------------------------------------------------------
     observed_versions: Set[str] = set()
@@ -236,7 +246,7 @@ def evaluate_profile(
             v for raw in observed_versions if (v := normalize_version(raw))
         }
         extra = normalised_observed - required_versions
-        missing = required_versions - normalised_observed
+        missing = required_versions - normalised_observed - set(untested)
         if extra:
             violations.append(
                 ProfileViolation(
@@ -257,7 +267,9 @@ def evaluate_profile(
     # --- TLS 1.2-and-below ciphers (Modern has none to check — TLS 1.3 only) --
     allowed_ciphers = set(spec.get("ciphers", {}).get("openssl", []))
     if allowed_ciphers and result.enumeration is not None:
-        evaluated_anything = True
+        # --- 0.6.3: a target that was never reached has not passed this check.
+        if any(c.supported is not None for c in result.enumeration.ciphers):
+            evaluated_anything = True
         observed_ciphers = {c.name for c in result.enumeration.supported_ciphers}
         disallowed = observed_ciphers - allowed_ciphers
         if disallowed:
@@ -413,7 +425,7 @@ def evaluate_profile(
         profile_name=profile_name,
         compliant=compliant,
         violations=violations,
-        not_evaluated=list(_NOT_EVALUATED),
+        not_evaluated=not_evaluated,
     )
 
 

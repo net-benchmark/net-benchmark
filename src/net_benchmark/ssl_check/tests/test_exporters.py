@@ -43,7 +43,11 @@ from net_benchmark.ssl_check.exporters import (
     SSLPDFExporter,
     build_provenance,
 )
-from net_benchmark.ssl_check.handshake import HandshakeStatus, StartTLSProtocol
+from net_benchmark.ssl_check.handshake import (
+    HandshakeStatus,
+    StartTLSProtocol,
+    TLSVersion,
+)
 
 from .conftest import TLSServerHandle
 
@@ -816,3 +820,28 @@ class TestReportBranding:
         )
         wb = load_workbook(str(out))
         assert len(wb["Summary"]._images) == 0
+
+
+@pytest.mark.parametrize(
+    "tls12, tls13, expected",
+    [
+        (True, True, "TLSv1.3"),
+        (True, False, "TLSv1.2"),
+        (True, None, None),  # the highest one is unknown
+        (None, True, "TLSv1.3"),
+        (False, False, None),
+    ],
+)
+def test_highest_supported_version_with_an_untested_one(tls12, tls13, expected) -> None:
+    from net_benchmark.ssl_check.enumeration import EnumerationResult, VersionSupport
+    from net_benchmark.ssl_check.exporters import _highest_supported_version
+
+    enumeration = EnumerationResult(
+        attempted=True,
+        versions=[
+            VersionSupport(TLSVersion.SSLV3, None, "not tested: reason"),
+            VersionSupport(TLSVersion.TLSV1_2, tls12),
+            VersionSupport(TLSVersion.TLSV1_3, tls13),
+        ],
+    )
+    assert _highest_supported_version(enumeration) == expected

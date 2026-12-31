@@ -2148,12 +2148,17 @@ def load_test(
         # node used purely as a generator still produces the one artifact that
         # matters even if its own exports are turned off.
         if emit_summary:
-            payload = [s.to_dict() for s in summaries]
+            # --- 0.6.3: to_json, because an interval with a single request has
+            # no standard deviation and json.dumps would write that as NaN. One
+            # line, so the summary can be picked out of a container's log.
+            summary_json = to_json(
+                [s.to_dict() for s in summaries], default=str, indent=None
+            )
             if emit_summary == "-":
-                click.echo(json.dumps(payload, default=str))
+                click.echo(summary_json)
             else:
                 with open(emit_summary, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, default=str)
+                    fh.write(summary_json)
                 if not quiet:
                     click.echo(success(f"Worker summary written to: {emit_summary}"))
 
