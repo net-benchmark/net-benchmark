@@ -240,6 +240,9 @@ Accepts an ISO 8601 date (`2027-03-15`) or datetime
 (`2027-03-15T00:00:00Z`). The date is fixed once for the whole run, so every
 target in a multi-target scan is judged against the same instant.
 
+Revocation is the exception: `--check-revocation` always reports the status as
+of now.
+
 ## Thresholds and CI gating
 
 ```bash
