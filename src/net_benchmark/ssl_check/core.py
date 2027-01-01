@@ -825,6 +825,9 @@ class SSLCheckEngine:
         # completes would be checking a lifetime that has already drifted out
         # from under it by the run's own duration.
         #
+        # --- 0.6.3: revocation is the exception. It says what the CA states
+        # today, so the age of a CRL or OCSP answer is not judged by as_of.
+        #
         # None means "now, read once at construction" — not "read live on
         # every call" — for exactly that reason: a `None` sentinel threaded
         # through per-call would still leave every call reading the clock
@@ -1597,7 +1600,8 @@ class SSLCheckEngine:
             result.certificate.revocation,
             client=self._http_client,
             issuer=issuer,
-            now=self.as_of,
+            # --- 0.6.3: no `now=self.as_of`. CRL and OCSP answers are judged by
+            # the real clock, whatever --as-of says; see `check_revocation`.
             ocsp_timeout=self.ocsp_timeout,
             crl_timeout=self.crl_timeout,
         )

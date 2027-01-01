@@ -642,7 +642,12 @@ def _probe_dh_params_sync(host: str, port: int, link: ProbeLink) -> DHParamsResu
         result.rfc7919_groups = [str(g).rsplit(".", 1)[-1] for g in analysis.groups]
         result.key_reuse = analysis.key_reuse
         if analysis.dhparam is not None:
-            result.classic_dhe_key_size = int(analysis.dhparam.key_size)
+            # --- 0.6.3: from the prime itself. CryptoLyzer's `key_size` is an
+            # object that int() does not accept, and it is rounded up to whole
+            # bytes: 2047 bits reads as 2048.
+            result.classic_dhe_key_size = int(
+                analysis.dhparam.parameter_numbers.p
+            ).bit_length()
             result.classic_dhe_is_prime = bool(analysis.dhparam.prime)
             result.classic_dhe_is_safe_prime = bool(analysis.dhparam.safe_prime)
             if analysis.dhparam.well_known is not None:

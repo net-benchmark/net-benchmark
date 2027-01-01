@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 if TYPE_CHECKING:
     from net_benchmark.ssl_check.core import SSLResult
 
-from net_benchmark.ssl_check.certificate import KeyType
+from net_benchmark.ssl_check.certificate import KeyType, PublicKeyInfo
 
 RUBRIC_VERSION = "SSL Labs SSL Server Rating Guide 2009r (16 May 2025)"
 RUBRIC_URL = "https://github.com/ssllabs/research/wiki/SSL-Server-Rating-Guide"
@@ -292,6 +292,28 @@ def _cipher_strength_score(cipher_names: List[str]) -> Optional[Tuple[float, int
 # Key exchange (Table 4) -- from certificate key size and/or DH/ECDHE
 # parameter size, whichever this module has.
 # ---------------------------------------------------------------------------
+
+
+# --- 0.6.3: the guide has two limits for RSA keys (2009e) and DH parameters
+# (2009i, 2009j). Below the first is "insecure", an F. From there up to the second
+# is "weak", which limits the grade to B.
+_INSECURE_BELOW_BITS = 1024
+_WEAK_BELOW_BITS = 2048
+
+
+def _is_weak_not_insecure_rsa(key: PublicKeyInfo) -> bool:
+    return (
+        key.key_type is KeyType.RSA
+        and key.key_size is not None
+        and _INSECURE_BELOW_BITS <= key.key_size < _WEAK_BELOW_BITS
+    )
+
+
+def _classic_dhe_bits(result: "SSLResult") -> Optional[int]:
+    deep = result.deep_introspection
+    if deep is None or deep.dh_params is None:
+        return None
+    return deep.dh_params.classic_dhe_key_size
 
 
 def _key_exchange_score_bucket(bits: int) -> int:
@@ -532,7 +554,13 @@ def grade_certificate(result: "SSLResult") -> GradeResult:
         )
         return grade_result
 
-    if certificate.public_key is not None and certificate.public_key.weak:
+    # --- 0.6.3: RSA from 1024 to 2047 bits is limited to B in `_apply_caps`. The
+    # guide names no size for other key types, so a weak one of those is an F.
+    if (
+        certificate.public_key is not None
+        and certificate.public_key.weak
+        and not _is_weak_not_insecure_rsa(certificate.public_key)
+    ):
         grade_result.grade = Grade.F
         grade_result.applied_rules.append(
             f"base: insecure key ({certificate.public_key.weak_reason}) -> F"
@@ -566,6 +594,17 @@ def grade_certificate(result: "SSLResult") -> GradeResult:
             protocol_versions.extend(result.deep_introspection.versions.versions)
         if result.deep_introspection.tls13_ciphers is not None:
             cipher_names.extend(result.deep_introspection.tls13_ciphers.suites)
+        # --- 0.6.3: the flag alone means 1024 bits or less, see `_apply_caps`.
+        vulnerabilities = result.deep_introspection.vulnerabilities
+        if (
+            vulnerabilities is not None
+            and vulnerabilities.weak_dh
+            and _classic_dhe_bits(result) is None
+        ):
+            grade_result.data_gaps.append(
+                "DH parameters of 1024 bits or less, exact size not measured; "
+                "the grade is F if they are under 1024 bits"
+            )
     else:
         grade_result.data_gaps.append(
             "TLS deep introspection did not run (--deep-introspection); "
@@ -740,6 +779,12 @@ def _apply_caps(
     if normalised_versions and "TLS1.3" not in normalised_versions | untested:
         cap_to(Grade.A_MINUS, "TLS 1.3 not supported (2009r)")
 
+    # --- 0.6.3
+    if result.certificate is not None and _is_weak_not_insecure_rsa(
+        result.certificate.public_key
+    ):
+        cap_to(Grade.B, "RSA key under 2048 bits (2009e)")
+
     if vulns is not None:
         if vulns.insecure_ssl_version and vulns.beast:
             cap_to(Grade.B, "vulnerable to BEAST (2009c)")
@@ -759,14 +804,12 @@ def _apply_caps(
             cap_to(Grade.F, "export-grade cipher suites supported (2009i)")
         if vulns.anonymous_dh:
             cap_to(Grade.F, "anonymous Diffie-Hellman key exchange (guide Table 4)")
-        if vulns.weak_dh:
+        # --- 0.6.3: the measured size decides. CryptoLyzer's `weak_dh` includes
+        # exactly 1024 bits, which is a B and not an F.
+        dh_bits = _classic_dhe_bits(result)
+        if dh_bits is not None and dh_bits < _INSECURE_BELOW_BITS:
             cap_to(Grade.F, "DH parameters under 1024 bits (2009i)")
-        elif (
-            result.deep_introspection is not None
-            and result.deep_introspection.dh_params is not None
-            and result.deep_introspection.dh_params.classic_dhe_key_size is not None
-            and result.deep_introspection.dh_params.classic_dhe_key_size < 2048
-        ):
+        elif vulns.weak_dh or (dh_bits is not None and dh_bits < _WEAK_BELOW_BITS):
             cap_to(Grade.B, "DH parameters under 2048 bits (2009j)")
         if vulns.sweet32 and normalised_versions & {"TLS1.1", "TLS1.2", "TLS1.3"}:
             cap_to(Grade.C, "3DES/64-bit-block cipher usable with TLS 1.1+ (2009n)")
