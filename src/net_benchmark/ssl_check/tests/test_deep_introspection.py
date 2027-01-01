@@ -27,6 +27,7 @@ pytest.importorskip(
 
 from net_benchmark.ssl_check.deep_introspection import (  # noqa: E402
     DeepIntrospectionAvailability,
+    DeepIntrospectionResult,
     deep_introspection_availability,
     default_crypto_executor,
     probe_client_simulation,
@@ -38,6 +39,17 @@ from net_benchmark.ssl_check.deep_introspection import (  # noqa: E402
     probe_versions,
     probe_vulnerabilities,
 )
+from net_benchmark.ssl_check.enumeration import (  # noqa: E402
+    CipherStrength,
+    CipherSupport,
+    EnumerationResult,
+    VersionSupport,
+)
+from net_benchmark.ssl_check.grading import Grade, grade_certificate  # noqa: E402
+from net_benchmark.ssl_check.handshake import TLSVersion  # noqa: E402
+from net_benchmark.ssl_check.mozilla_profile import evaluate_profile  # noqa: E402
+
+from .test_grading import _base_result  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("localhost_resolves_to_ipv4")
 
@@ -270,7 +282,107 @@ class TestPostQuantumGroups:
         assert result.post_quantum_groups == ["X25519_KYBER_768_R3_CLOUDFLARE"]
 
 
+# --- 0.6.3: safe primes made with `openssl dhparam <bits>`, for test servers only.
+DH_PARAMS = {
+    1024: """\
+-----BEGIN DH PARAMETERS-----
+MIGHAoGBAJd0x2Fg4VrDlgKVUfar6eayhKJcE73C/2QG92JXH66lUGTQ7n6Yq31a
+/yRIHQ6clSe5vMKJ9QTQtfgUjOHOYAoqRW/O7v3wFrrlISJS3XPwOVsu6whAKAM2
+5eIxcT2UcspQAIvKLU4ETqLOXwg3JqJDjbUvw9WVtKRqWjKbBHLfAgEC
+-----END DH PARAMETERS-----
+""",
+    1025: """\
+-----BEGIN DH PARAMETERS-----
+MIGHAoGBAfKJNST5QBx+MoHZ1FE36yj+71d/NO/OjbKjfLSTu/y16P+LD37X9EdP
+GccCVSEtSPS+WOY1jggwE4m4XdEOsUqldbSLcrwfNyBh8E8JKKYerCb8dxVtekVj
+RFG17UIgpEazQcjNkBNWKmuSo80HLVRhM83jkW+04GybFkhid+/nAgEC
+-----END DH PARAMETERS-----
+""",
+    2047: """\
+-----BEGIN DH PARAMETERS-----
+MIIBBwKCAQBlGizYK5V01mUyz1mWk79LPK+77Dy3iYBEA9qKkAt4yGHjYROE0Qz5
+4Jb4b2wFu/zpxLMcYGqh5SqAXMS2Sq0s0EVyV8nWi7Gwtu9IGmHkNYQOmaQ6mkoF
+EuNdmQ+LhH2yGNW8M+fvzpPofqjIOmJeLfY2Jd1Zyo7s9SAh6pLjONgACKdxa++N
+HKmXTG5s8cFYfyYYz1ct6bHQ4bZOjU6gyanwGX2jMXsCzyVJtohWsLEzUTfaa2xa
+nJSpY9Y01cEPaoChJNzQY8/fN+6CfIdVWcO6US8KAAmf6bUTa4aj1Uy/UtUyqAla
+WPPdhBXFn8HfYqiByJSZH1OAmZYpoL5PAgEC
+-----END DH PARAMETERS-----
+""",
+    2048: """\
+-----BEGIN DH PARAMETERS-----
+MIIBCAKCAQEA1U8uMrT0JIDVTrAKBudmNXrj/1NtQOvRb99ZvmQWyVOFFEVyz+uP
+yJKS9eCgrIv6OSwNbyfezRAee6y8CJ1tEHcOvi4eBYlNActwDlnFuxbJlIQeFgO3
+M+frWhwCH/KCWarurBygErdYOI0YejMMfa0x9ugHe5xFLC6cYhVm7Xz9LAtxAPx/
+rtks84iJ8W7qvreydJY9TREDU8JqAA740b7xj5nrKtQTr3hyQoQNp4wTaY6FOgRz
+p4WylgkYWpHk3bttuwWkj3mgtWmJGQR+TyZ6ivfKVCCCW6NmaIaT1QERRWT8nQ1q
+YG7nopyyAocXYp7+5mVFT/1Y1+AYaNaelwIBAg==
+-----END DH PARAMETERS-----
+""",
+}
+
+
 class TestProbeDHParams:
+    @pytest.mark.parametrize(
+        "bits, grade, dh_violations",
+        [
+            (1024, Grade.B, ["1024 bits"]),
+            (1025, Grade.B, ["1025 bits"]),
+            (2047, Grade.B, ["2047 bits"]),
+            (2048, Grade.A, []),
+        ],
+    )
+    async def test_dhe_server_size_reaches_the_verdicts(
+        self, tls_server, executor, tmp_path, bits, grade, dh_violations
+    ) -> None:
+        """--- 0.6.3: the size was never read from a real server, so neither
+        2048-bit limit applied to one. No hand-built DHParamsResult here."""
+        from .conftest import make_key
+
+        pem = tmp_path / "dh.pem"
+        pem.write_text(DH_PARAMS[bits])
+        handle = await tls_server(
+            key=make_key("rsa2048"),
+            max_version=ssl.TLSVersion.TLSv1_2,
+            cipher_string="DHE-RSA-AES256-GCM-SHA384:@SECLEVEL=0",
+            dh_params=pem,
+        )
+        dh = await probe_dh_params("localhost", handle.port, executor=executor)
+        assert dh.error is None
+        assert dh.classic_dhe_key_size == bits
+        assert dh.classic_dhe_is_prime is True
+        assert dh.classic_dhe_is_safe_prime is True
+        assert dh.weak is (bits < 2048)
+
+        vulnerabilities = await probe_vulnerabilities(
+            "localhost", handle.port, executor=executor
+        )
+        assert vulnerabilities.error is None
+        # CryptoLyzer's own limit, which includes 1024.
+        assert vulnerabilities.weak_dh is (bits <= 1024)
+
+        result = _base_result(
+            enumeration=EnumerationResult(
+                attempted=True,
+                versions=[
+                    VersionSupport(TLSVersion.TLSV1_2, True),
+                    VersionSupport(TLSVersion.TLSV1_3, True),
+                ],
+                ciphers=[
+                    CipherSupport(
+                        "DHE-RSA-AES256-GCM-SHA384", None, True, CipherStrength.A, ""
+                    )
+                ],
+            ),
+            deep_introspection=DeepIntrospectionResult(
+                attempted=True, dh_params=dh, vulnerabilities=vulnerabilities
+            ),
+        )
+        assert grade_certificate(result).grade is grade
+        profile = evaluate_profile("intermediate", {"dh_param_size": 2048}, result)
+        assert [
+            v.observed for v in profile.violations if v.field == "dh_param_size"
+        ] == dh_violations
+
     async def test_ecdhe_only_server_has_no_classic_dhe(
         self, tls_server, executor
     ) -> None:

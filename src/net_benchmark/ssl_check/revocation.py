@@ -732,6 +732,11 @@ async def check_revocation(
     across an entire scan; when not given and `use_crl_cache` is True, a
     default-location cache is created per call. Pass `use_crl_cache=False`
     for offline/no-disk-write operation.
+
+    --- 0.6.3: `now` is the clock that `next_update` is compared with, and
+    defaults to the real one. RFC 6960 (4.2.2.1) compares it with the local
+    system time. Do not pass an --as-of date: most CRL and OCSP answers are stale
+    a few days ahead, so a certificate that is revoked today would pass.
     """
     audit = RevocationAudit(attempted=True)
     now = now or datetime.now(tz=timezone.utc)

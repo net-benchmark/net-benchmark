@@ -173,12 +173,20 @@ class TestCertificateBaseFailures:
         grade = grade_certificate(result)
         assert grade.grade is Grade.F
 
-    def test_weak_key_is_f(self) -> None:
-        cert = _certificate(key_type=KeyType.RSA, key_size=512)
-        cert.public_key.weak = True
-        cert.public_key.weak_reason = "RSA key under 2048 bits"
-        result = _base_result(certificate=cert)
-        grade = grade_certificate(result)
+    @pytest.mark.parametrize(
+        "key_type, key_size",
+        [
+            (KeyType.RSA, 512),
+            (KeyType.RSA, 1023),
+            (KeyType.ECDSA, 224),
+            (KeyType.DSA, 2048),
+        ],
+    )
+    def test_weak_key_is_f(self, key_type: KeyType, key_size: int) -> None:
+        """An RSA key under 1024 bits is "insecure" (2009e). The guide names no
+        size for other key types: any weak one is an F."""
+        cert = _certificate(key_type=key_type, key_size=key_size, weak_key=True)
+        grade = grade_certificate(_base_result(certificate=cert))
         assert grade.grade is Grade.F
 
     def test_no_certificate_no_grade(self) -> None:
@@ -638,3 +646,86 @@ class TestUntestedVersions:
         psk = with_gcm("PSK-AES128-GCM-SHA256", None)
         assert capped(psk)
         assert not any("PSK" in g for g in psk.data_gaps)
+
+
+class TestKeyAndDHSizeLimits:
+    """--- 0.6.3: below 1024 bits is an F, 1024 to 2047 is limited to B
+    (2009e for RSA keys, 2009i and 2009j for DH parameters).
+
+    Everything else here is TLS 1.2 and 1.3 with AES-256-GCM. An 80 for key
+    exchange gives 0.30*100 + 0.30*80 + 0.40*100 = 94, an A without the limit.
+    """
+
+    @staticmethod
+    def _grade(certificate=None, dh_bits=None, weak_dh=False):
+        return grade_certificate(
+            _base_result(
+                certificate=certificate or _certificate(),
+                enumeration=EnumerationResult(
+                    attempted=True,
+                    versions=[
+                        VersionSupport(TLSVersion.TLSV1_2, True),
+                        VersionSupport(TLSVersion.TLSV1_3, True),
+                    ],
+                    ciphers=[
+                        CipherSupport(
+                            "DHE-RSA-AES256-GCM-SHA384",
+                            None,
+                            True,
+                            CipherStrength.A,
+                            "",
+                        )
+                    ],
+                ),
+                deep_introspection=DeepIntrospectionResult(
+                    attempted=True,
+                    dh_params=DHParamsResult(
+                        attempted=True, classic_dhe_key_size=dh_bits
+                    ),
+                    vulnerabilities=VulnerabilitiesResult(
+                        attempted=True, weak_dh=weak_dh
+                    ),
+                ),
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "bits, expected",
+        [
+            (1023, Grade.F),
+            (1024, Grade.B),
+            (1025, Grade.B),
+            (2047, Grade.B),
+            (2048, Grade.A),
+            (2049, Grade.A),
+        ],
+    )
+    def test_rsa_key(self, bits: int, expected: Grade) -> None:
+        certificate = _certificate(
+            key_type=KeyType.RSA, key_size=bits, weak_key=bits < 2048
+        )
+        grade = self._grade(certificate)
+        assert grade.grade is expected
+        assert any("2009e" in r for r in grade.applied_rules) is (expected is Grade.B)
+
+    @pytest.mark.parametrize(
+        "bits, expected",
+        [
+            (1023, Grade.F),
+            (1024, Grade.B),
+            (1025, Grade.B),
+            (2047, Grade.B),
+            (2048, Grade.A),
+            (2049, Grade.A),
+        ],
+    )
+    def test_dh_parameters(self, bits: int, expected: Grade) -> None:
+        # CryptoLyzer sets weak_dh up to and including 1024 bits.
+        grade = self._grade(dh_bits=bits, weak_dh=bits <= 1024)
+        assert grade.grade is expected
+        assert not any("exact size" in g for g in grade.data_gaps)
+
+    def test_weak_dh_without_a_size_is_named(self) -> None:
+        grade = self._grade(dh_bits=None, weak_dh=True)
+        assert grade.grade is Grade.B
+        assert any("exact size not measured" in g for g in grade.data_gaps)

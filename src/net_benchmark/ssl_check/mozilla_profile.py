@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,18 +87,22 @@ _CURVE_NAME_ALIASES = {"secp256r1": "prime256v1"}
 # Native (not RSA-equivalent — grading.py's conversion is for a different
 # table with different units) curve bit sizes, for comparison against the
 # guidelines' own ecdh_param_size field.
-_NATIVE_CURVE_BITS = {
-    "SECP521R1": 521,
-    "SECP384R1": 384,
-    "X448": 448,
-    "SECP256R1": 256,
-    "PRIME256V1": 256,
-    "X25519": 256,
-}
+# --- 0.6.3: the size is read from the name. A table with the common curves only
+# made a server with secp224r1 compliant, because an unlisted curve was skipped.
+_CURVE_SIZE_IN_NAME = re.compile(r"(?:SEC[PT]|BRAINPOOLP|PRIME)(\d+)")
+# The number in these names is not the size the guidelines count.
+_NATIVE_CURVE_BITS = {"X448": 448, "X25519": 256}
 
 
 def _native_curve_bits(name: str) -> Optional[int]:
+    """Size of the elliptic curve in a group name, None if there is none.
+
+    A hybrid group ("SECP256R1_ML_KEM_768") counts with its curve. FFDHE and pure
+    post-quantum groups have no curve.
+    """
     upper = name.upper()
+    if match := _CURVE_SIZE_IN_NAME.search(upper):
+        return int(match.group(1))
     for key, bits in _NATIVE_CURVE_BITS.items():
         if key in upper:
             return bits

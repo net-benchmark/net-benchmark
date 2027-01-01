@@ -483,3 +483,39 @@ class TestUntestedVersions:
             dict.fromkeys(TLSVersion), {"ECDHE-RSA-AES128-GCM-SHA256": None}
         )
         assert outcome.compliant is None
+
+
+class TestECDHSizeLimit:
+    """--- 0.6.3: a curve missing from a table used to be skipped."""
+
+    @pytest.mark.parametrize("profile", ["modern", "intermediate"])
+    @pytest.mark.parametrize(
+        "groups, observed",
+        [
+            (["X25519", "SECP224R1"], ["224 bits"]),
+            (["SECP192R1"], ["192 bits"]),
+            (["X25519", "SECT233K1"], ["233 bits"]),
+            (["SECT239K1", "SECP256R1"], ["239 bits"]),
+            (["SECP256R1"], []),
+            (["SECP256K1"], []),
+            (["BRAINPOOLP256R1"], []),
+            (["SECT283K1"], []),
+            (["X25519", "X448"], []),
+            # The number of the post-quantum part is not a curve size.
+            (["X25519_KYBER_512_R3", "SECP256R1_ML_KEM_512"], []),
+            (["FFDHE2048", "MLKEM512"], []),
+        ],
+    )
+    def test_boundary(self, profile, groups, observed) -> None:
+        result = _base_result(
+            deep_introspection=DeepIntrospectionResult(
+                attempted=True,
+                named_groups=NamedGroupsResult(attempted=True, groups=groups),
+            )
+        )
+        outcome = evaluate_profile(
+            profile, REAL_GUIDELINES["configurations"][profile], result
+        )
+        assert [
+            v.observed for v in outcome.violations if v.field == "ecdh_param_size"
+        ] == observed
