@@ -18,6 +18,7 @@ except ImportError:
 
 from net_benchmark.dns_benchmark.analysis import BenchmarkAnalyzer
 from net_benchmark.dns_benchmark.core import DNSQueryResult
+from net_benchmark.utils.helpers import format_latency, to_json
 
 matplotlib.use("Agg")  # Use non-interactive backend
 
@@ -64,9 +65,7 @@ class ExportBundle:
             "error_stats": error_stats,
         }
         with open(output_path, "w", encoding="utf-8") as f:
-            import json
-
-            json.dump(payload, f, indent=2)
+            f.write(to_json(payload))
 
 
 class CSVExporter:
@@ -731,6 +730,11 @@ class PDFExporter:
 
         current_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        # --- 0.6.3: a resolver with no successful query has no latency, and one
+        # with a single successful query has no standard deviation.
+        def cell(value: float) -> str:
+            return f"<td>{format_latency(value, unit='', decimals=1)}</td>"
+
         # Optional success chart block
         success_block = ""
         if success_chart_b64:
@@ -856,8 +860,8 @@ class PDFExporter:
                 <h2>Executive Summary</h2>
                 <p><strong>Total queries:</strong> {overall_stats['total_queries']}</p>
                 <p><strong>Successful:</strong> {overall_stats['successful_queries']} ({overall_stats['overall_success_rate']:.1f}%)</p>
-                <p><strong>Average latency:</strong> {overall_stats['overall_avg_latency']:.1f} ms</p>
-                <p><strong>Median latency:</strong> {overall_stats['overall_median_latency']:.1f} ms</p>
+                <p><strong>Average latency:</strong> {format_latency(overall_stats['overall_avg_latency'], decimals=1)}</p>
+                <p><strong>Median latency:</strong> {format_latency(overall_stats['overall_median_latency'], decimals=1)}</p>
                 <p><strong>Resolvers tested:</strong> {overall_stats['resolver_count']}</p>
                 <p><strong>Domains tested:</strong> {overall_stats['domain_count']}</p>
                 <p><strong>Fastest resolver:</strong> {overall_stats['fastest_resolver']}</p>
@@ -905,9 +909,9 @@ class PDFExporter:
                 </tr>
                 {''.join(
                     f"<tr><td>{r.resolver_name}</td><td>{r.resolver_ip}</td>"
-                    f"<td>{r.min_latency:.1f}</td><td>{r.avg_latency:.1f}</td>"
-                    f"<td>{r.max_latency:.1f}</td><td>{r.std_latency:.1f}</td>"
-                    f"<td>{r.p95_latency:.1f}</td><td>{r.success_rate:.1f}%</td></tr>"
+                    f"{cell(r.min_latency)}{cell(r.avg_latency)}"
+                    f"{cell(r.max_latency)}{cell(r.std_latency)}"
+                    f"{cell(r.p95_latency)}<td>{r.success_rate:.1f}%</td></tr>"
                     for r in resolver_stats
                 )}
             </table>

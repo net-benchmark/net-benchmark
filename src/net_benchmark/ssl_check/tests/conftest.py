@@ -170,6 +170,7 @@ async def _start_tls_server(
     min_version: Optional[ssl.TLSVersion] = None,
     cipher_string: Optional[str] = None,
     honor_client_cipher_order: bool = False,
+    dh_params: Optional[Path] = None,
     hold_open_s: float = 0.2,
 ) -> TLSServerHandle:
     """Start a bare TLS server: accept, hold briefly, close.
@@ -184,6 +185,9 @@ async def _start_tls_server(
     default — confirmed empirically before adding this, not assumed — so a
     server honouring the client's order at all is the case that needs an
     explicit override here, not the default one.
+
+    `dh_params` is a PEM file for classic DHE. It also needs an RSA key and a
+    `cipher_string` with a DHE-RSA suite. OpenSSL refuses less than 1024 bits.
     """
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(cert_path), str(key_path))
@@ -193,6 +197,8 @@ async def _start_tls_server(
         context.minimum_version = min_version
     if cipher_string is not None:
         context.set_ciphers(cipher_string)
+    if dh_params is not None:
+        context.load_dh_params(str(dh_params))
     if honor_client_cipher_order:
         context.options &= ~ssl.OP_CIPHER_SERVER_PREFERENCE
 
@@ -250,6 +256,7 @@ async def tls_server(
         min_version: Optional[ssl.TLSVersion] = None,
         cipher_string: Optional[str] = None,
         honor_client_cipher_order: bool = False,
+        dh_params: Optional[Path] = None,
         **cert_kwargs: object,
     ) -> TLSServerHandle:
         if cert is None:
@@ -262,6 +269,7 @@ async def tls_server(
             min_version=min_version,
             cipher_string=cipher_string,
             honor_client_cipher_order=honor_client_cipher_order,
+            dh_params=dh_params,
         )
         handles.append(handle)
         return handle

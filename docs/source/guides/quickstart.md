@@ -33,7 +33,7 @@ net-benchmark dns monitoring --use-defaults --dot \
   --alert-latency 150 --output monitor.log
 
 # Find your fastest HTTP endpoint right now
-net-benchmark http top --limit 5
+net-benchmark http top --use-defaults --limit 5
 
 # Compare two APIs side-by-side
 net-benchmark http compare api.example.com api2.example.com --iterations 3 --show-details

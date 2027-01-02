@@ -907,24 +907,30 @@ def audit_lifetime(
 ) -> LifetimeAudit:
     """Audit validity period against the CA/B schedule.
 
-    The CA/B Baseline Requirements define the validity period as notBefore
-    through notAfter inclusive, and the cap as an upper bound on that span. So
-    the comparison is `not_after - not_before > cap`, matching how zlint
-    implements the same lint — not `>=`, which would fail every certificate
-    issued exactly at the limit.
+    --- 0.6.3: the validity period runs from notBefore through notAfter,
+    inclusive (RFC 5280, 4.1.2.5), so it is one second longer than
+    `not_after - not_before`. The CA/B Baseline Requirements (6.3.2) count a
+    day as 86,400 seconds and any time beyond that as an additional day.
+    Timestamps exactly 200 days apart are therefore 201 days, over a 200-day
+    cap; one second less is 200 days, within it. zlint does the same in
+    `CertificateValidityInSeconds` and `CertificateValidityInDays`.
+
+    `lifetime_days` is that inclusive period in days, rounded up. The cap, the
+    next cap and the short-lived threshold are compared with the same period.
     """
     now = now or datetime.now(tz=timezone.utc)
 
     not_before = cert.not_valid_before_utc
     not_after = cert.not_valid_after_utc
 
-    span = not_after - not_before
-    lifetime_days = span.days
+    validity = not_after - not_before + timedelta(seconds=1)
+    # Floor division of the negated value rounds up, without going through float.
+    lifetime_days = -(-validity // timedelta(days=1))
     days_remaining = (not_after - now).days
 
     cap_days, cap_from = cab_lifetime_cap(not_before)
     short_threshold = cab_short_lived_threshold(not_before)
-    short_lived = short_threshold is not None and span <= timedelta(
+    short_lived = short_threshold is not None and validity <= timedelta(
         days=short_threshold
     )
 
@@ -949,7 +955,7 @@ def audit_lifetime(
         )
         return audit
 
-    if span > timedelta(days=cap_days):
+    if validity > timedelta(days=cap_days):
         audit.verdict = LifetimeVerdict.NON_COMPLIANT
         audit.detail = (
             f"validity period of {lifetime_days} days exceeds the {cap_days}-day "
@@ -969,7 +975,7 @@ def audit_lifetime(
         next_days is not None
         and next_from is not None
         and not_after >= next_from
-        and span > timedelta(days=next_days)
+        and validity > timedelta(days=next_days)
     ):
         audit.verdict = LifetimeVerdict.FAILS_AT_NEXT_RENEWAL
         audit.detail = (

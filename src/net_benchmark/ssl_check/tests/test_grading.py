@@ -8,6 +8,8 @@ whatever the code happens to produce. Comments show the arithmetic.
 
 from __future__ import annotations
 
+import pytest
+
 from net_benchmark.ssl_check.certificate import (
     CertificateInfo,
     Fingerprints,
@@ -171,12 +173,20 @@ class TestCertificateBaseFailures:
         grade = grade_certificate(result)
         assert grade.grade is Grade.F
 
-    def test_weak_key_is_f(self) -> None:
-        cert = _certificate(key_type=KeyType.RSA, key_size=512)
-        cert.public_key.weak = True
-        cert.public_key.weak_reason = "RSA key under 2048 bits"
-        result = _base_result(certificate=cert)
-        grade = grade_certificate(result)
+    @pytest.mark.parametrize(
+        "key_type, key_size",
+        [
+            (KeyType.RSA, 512),
+            (KeyType.RSA, 1023),
+            (KeyType.ECDSA, 224),
+            (KeyType.DSA, 2048),
+        ],
+    )
+    def test_weak_key_is_f(self, key_type: KeyType, key_size: int) -> None:
+        """An RSA key under 1024 bits is "insecure" (2009e). The guide names no
+        size for other key types: any weak one is an F."""
+        cert = _certificate(key_type=key_type, key_size=key_size, weak_key=True)
+        grade = grade_certificate(_base_result(certificate=cert))
         assert grade.grade is Grade.F
 
     def test_no_certificate_no_grade(self) -> None:
@@ -351,6 +361,48 @@ class TestBaseScoring:
         assert grade.numerical_score == 73.5
         assert grade.grade is Grade.C
 
+    # --- 0.6.3: one suite without forward secrecy capped the grade at B with
+    # "no forward secrecy support", next to ECDHE suites.
+    @pytest.mark.parametrize(
+        "ciphers, versions, groups, capped",
+        [
+            (["AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256"], [], [], False),
+            (["AES128-GCM-SHA256", "DHE-RSA-AES128-GCM-SHA256"], [], [], False),
+            (["AES128-GCM-SHA256"], ["TLS 1.3"], [], False),
+            (["AES128-GCM-SHA256"], [], ["X25519"], False),
+            (["AES128-GCM-SHA256"], [], [], True),
+        ],
+    )
+    def test_forward_secrecy_cap(
+        self,
+        ciphers: list[str],
+        versions: list[str],
+        groups: list[str],
+        capped: bool,
+    ) -> None:
+        result = _base_result(
+            enumeration=EnumerationResult(
+                attempted=True,
+                versions=[VersionSupport(TLSVersion.TLSV1_2, True)],
+                ciphers=[
+                    CipherSupport(name, None, True, CipherStrength.A, "")
+                    for name in ciphers
+                ],
+            ),
+            deep_introspection=DeepIntrospectionResult(
+                attempted=True,
+                versions=VersionProbeResult(
+                    attempted=True, versions=["TLS 1.2", *versions]
+                ),
+                named_groups=NamedGroupsResult(attempted=True, groups=groups),
+                vulnerabilities=VulnerabilitiesResult(
+                    attempted=True, non_forward_secret=True
+                ),
+            ),
+        )
+        rules = grade_certificate(result).applied_rules
+        assert any("no forward secrecy" in rule for rule in rules) is capped
+
     def test_only_rc4_fails(self) -> None:
         result = _base_result(
             enumeration=EnumerationResult(
@@ -499,3 +551,181 @@ class TestToDict:
         assert d["attempted"] is True
         assert "rubric_version" in d
         assert "inputs" in d
+
+
+NOT_TESTED = "not tested: no protocols available"
+
+
+class TestUntestedVersions:
+    """--- 0.6.3: `supported=None` is neither "enabled" nor "disabled"."""
+
+    @staticmethod
+    def _grade(versions, ciphers=(), deep=None):
+        strong = CipherSupport(
+            "ECDHE-RSA-AES256-GCM-SHA384", None, True, CipherStrength.A, "strong"
+        )
+        return grade_certificate(
+            _base_result(
+                enumeration=EnumerationResult(
+                    attempted=True,
+                    versions=[
+                        VersionSupport(v, s, None if s else NOT_TESTED)
+                        for v, s in versions.items()
+                    ],
+                    ciphers=list(ciphers) or [strong],
+                ),
+                deep_introspection=deep,
+            )
+        )
+
+    def test_untested_version_is_named_and_does_not_change_the_grade(self) -> None:
+        tested = {TLSVersion.TLSV1_2: True, TLSVersion.TLSV1_3: True}
+        clean = self._grade({TLSVersion.SSLV3: False, **tested})
+        gap = self._grade({TLSVersion.SSLV3: None, **tested})
+        assert gap.grade is clean.grade is Grade.A
+        assert not any("SSLv3" in g for g in clean.data_gaps)
+        assert any(g.startswith(f"SSLv3 {NOT_TESTED}") for g in gap.data_gaps)
+
+    def test_tls10_caps_the_grade(self) -> None:
+        grade = self._grade(
+            {
+                TLSVersion.TLSV1_0: True,
+                TLSVersion.TLSV1_2: True,
+                TLSVersion.TLSV1_3: True,
+            }
+        )
+        assert grade.grade is Grade.B
+
+    @pytest.mark.parametrize(
+        "versions, rule",
+        [
+            ({TLSVersion.TLSV1_2: True}, "TLS 1.3 not supported"),
+            ({TLSVersion.TLSV1_1: True, TLSVersion.TLSV1_2: False}, "TLS 1.2 not"),
+            ({TLSVersion.SSLV3: True, TLSVersion.TLSV1_2: False}, "only supported"),
+        ],
+    )
+    def test_missing_version_rules_need_a_refusal(self, versions, rule) -> None:
+        refused = self._grade({**versions, TLSVersion.TLSV1_3: False})
+        assert any(rule in r for r in refused.applied_rules)
+        untested = self._grade({**versions, TLSVersion.TLSV1_3: None})
+        assert not any(rule in r for r in untested.applied_rules)
+
+    def test_cryptolyzer_covers_what_openssl_cannot_offer(self) -> None:
+        deep = DeepIntrospectionResult(
+            attempted=True,
+            versions=VersionProbeResult(attempted=True, versions=["TLS 1.2"]),
+        )
+        grade = self._grade(
+            {
+                TLSVersion.SSLV3: None,
+                TLSVersion.TLSV1_2: True,
+                TLSVersion.TLSV1_3: None,
+            },
+            deep=deep,
+        )
+        assert not any("not tested" in g for g in grade.data_gaps)
+        assert any("TLS 1.3 not supported" in r for r in grade.applied_rules)
+
+    def test_no_aead_rule_needs_a_refusal(self) -> None:
+        versions = {TLSVersion.TLSV1_2: True, TLSVersion.TLSV1_3: True}
+        cbc = CipherSupport("AES256-SHA", None, True, CipherStrength.B, "CBC")
+
+        def with_gcm(name, supported):
+            gcm = CipherSupport(name, None, supported, CipherStrength.A, "AEAD")
+            return self._grade(versions, [cbc, gcm])
+
+        def capped(grade):
+            return any("no AEAD" in r for r in grade.applied_rules)
+
+        assert capped(with_gcm("DHE-RSA-AES128-GCM-SHA256", False))
+        untested = with_gcm("DHE-RSA-AES128-GCM-SHA256", None)
+        assert not capped(untested)
+        assert any("DHE-RSA-AES128-GCM-SHA256" in g for g in untested.data_gaps)
+        # A PSK suite can never be tested, so it neither lifts the cap nor counts
+        # as a gap.
+        psk = with_gcm("PSK-AES128-GCM-SHA256", None)
+        assert capped(psk)
+        assert not any("PSK" in g for g in psk.data_gaps)
+
+
+class TestKeyAndDHSizeLimits:
+    """--- 0.6.3: below 1024 bits is an F, 1024 to 2047 is limited to B
+    (2009e for RSA keys, 2009i and 2009j for DH parameters).
+
+    Everything else here is TLS 1.2 and 1.3 with AES-256-GCM. An 80 for key
+    exchange gives 0.30*100 + 0.30*80 + 0.40*100 = 94, an A without the limit.
+    """
+
+    @staticmethod
+    def _grade(certificate=None, dh_bits=None, weak_dh=False):
+        return grade_certificate(
+            _base_result(
+                certificate=certificate or _certificate(),
+                enumeration=EnumerationResult(
+                    attempted=True,
+                    versions=[
+                        VersionSupport(TLSVersion.TLSV1_2, True),
+                        VersionSupport(TLSVersion.TLSV1_3, True),
+                    ],
+                    ciphers=[
+                        CipherSupport(
+                            "DHE-RSA-AES256-GCM-SHA384",
+                            None,
+                            True,
+                            CipherStrength.A,
+                            "",
+                        )
+                    ],
+                ),
+                deep_introspection=DeepIntrospectionResult(
+                    attempted=True,
+                    dh_params=DHParamsResult(
+                        attempted=True, classic_dhe_key_size=dh_bits
+                    ),
+                    vulnerabilities=VulnerabilitiesResult(
+                        attempted=True, weak_dh=weak_dh
+                    ),
+                ),
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "bits, expected",
+        [
+            (1023, Grade.F),
+            (1024, Grade.B),
+            (1025, Grade.B),
+            (2047, Grade.B),
+            (2048, Grade.A),
+            (2049, Grade.A),
+        ],
+    )
+    def test_rsa_key(self, bits: int, expected: Grade) -> None:
+        certificate = _certificate(
+            key_type=KeyType.RSA, key_size=bits, weak_key=bits < 2048
+        )
+        grade = self._grade(certificate)
+        assert grade.grade is expected
+        assert any("2009e" in r for r in grade.applied_rules) is (expected is Grade.B)
+
+    @pytest.mark.parametrize(
+        "bits, expected",
+        [
+            (1023, Grade.F),
+            (1024, Grade.B),
+            (1025, Grade.B),
+            (2047, Grade.B),
+            (2048, Grade.A),
+            (2049, Grade.A),
+        ],
+    )
+    def test_dh_parameters(self, bits: int, expected: Grade) -> None:
+        # CryptoLyzer sets weak_dh up to and including 1024 bits.
+        grade = self._grade(dh_bits=bits, weak_dh=bits <= 1024)
+        assert grade.grade is expected
+        assert not any("exact size" in g for g in grade.data_gaps)
+
+    def test_weak_dh_without_a_size_is_named(self) -> None:
+        grade = self._grade(dh_bits=None, weak_dh=True)
+        assert grade.grade is Grade.B
+        assert any("exact size not measured" in g for g in grade.data_gaps)

@@ -123,6 +123,14 @@ cd net-benchmark
 pip install -e .
 ```
 
+### Verify a Release
+
+From 0.6.3 on, every release has signed checksums, an SBOM, a list of all dependency
+licences, and signed container images.
+
+- [Verify a release](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html): the checks for a security or procurement review
+- [Build from source and mirror internally](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html): for networks that do not install from PyPI or Docker Hub
+
 ### Verify Installation
 
 ```bash
@@ -146,6 +154,24 @@ net-benchmark dns benchmark --use-defaults --formats csv,excel
 # HTTP test with defaults
 net-benchmark http benchmark --use-defaults --formats csv,excel
 ```
+
+> [!WARNING]
+> **Without `--threshold`, a run exits `0` even if every request failed.**
+> `--assert` does not change that: it only records the result. In CI, always pass
+> at least one `--threshold`.
+
+```bash
+# Nothing listens on this port, so every request fails
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv
+echo $?   # 0
+
+net-benchmark http benchmark --targets http://127.0.0.1:9 --formats csv \
+  --threshold 'success_rate>=99'
+echo $?   # 1
+```
+
+`dns` has no `--threshold` yet: it exits `0` even if every query fails. Every command
+and its exit codes: [Exit codes](https://net-benchmark.readthedocs.io/en/latest/guides/automation-ci.html#exit-codes).
 
 ---
 
@@ -384,6 +410,7 @@ net-benchmark dns benchmark --resolvers "192.168.1.1" --domains "google.com" --d
 
 ```bash
 net-benchmark dns benchmark \
+  --use-defaults \
   --max-concurrent 200 \
   --iterations 5 \
   --timeout 3.0 \
@@ -411,6 +438,7 @@ net-benchmark dns benchmark \
 net-benchmark dns benchmark \
   --doh \
   --resolvers doh-providers.json \
+  --domains cloudflare.com,ietf.org \
   --dnssec-validate
 ```
 
@@ -432,8 +460,9 @@ net-benchmark dns benchmark \
 
 ```bash
 # Validate DNS migration
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers old-provider.json,new-provider.json \
+  --resolvers dns-providers.json \
   --domains business-domains.txt \
   --output migration-report/ \
   --formats pdf,excel
@@ -518,9 +547,10 @@ net-benchmark dns benchmark \
 
 ```bash
 # Test new DNS provider before switching
-# (--use-defaults would OVERRIDE --resolvers, so pass --domains instead)
+# (--use-defaults cannot be combined with --resolvers, so pass --domains too)
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers current-dns.json,new-dns.json \
+  --resolvers dns-providers.json \
   --domains business-domains.txt \
   --dnssec-validate \
   --output migration-report/ \
@@ -536,7 +566,8 @@ net-benchmark dns benchmark \
 ```bash
 # Compare Pi-hole against public resolvers
 # (resolvers are POSITIONAL arguments, not a --resolvers option)
-net-benchmark dns compare pihole.local 1.1.1.1 8.8.8.8 9.9.9.9 \
+# (192.168.1.2 is the IP address of your Pi-hole)
+net-benchmark dns compare 192.168.1.2 1.1.1.1 8.8.8.8 9.9.9.9 \
   --domains common-sites.txt \
   --iterations 10
 ```
@@ -1371,6 +1402,9 @@ net-benchmark http benchmark --use-defaults
 
 Results are automatically saved to `./benchmark_results/` with summary CSV, detailed raw data, and optional PDF/Excel reports.
 
+For CI, add a `--threshold`: without one the exit code is `0` even if every request
+failed. See [First Run](#first-run).
+
 ```bash
 # First‑run recommendations
 net-benchmark http benchmark --use-defaults --formats csv,excel
@@ -1573,7 +1607,7 @@ net-benchmark http benchmark \
 # Add to crontab for hourly reports
 0 * * * * net-benchmark http benchmark \
   --targets targets.txt \
-  --assert status=200 --assert max_latency=1000 \
+  --threshold "success_rate>=99" --threshold "p95_latency<1000" \
   --formats csv --quiet \
   --output /var/reports/http/$(date +\%Y\%m\%d_\%H)
 ```
@@ -1662,8 +1696,8 @@ net-benchmark http benchmark \
     pip install net-benchmark
     net-benchmark http benchmark \
       --targets "https://api.prod.example.com/health,https://web.prod.example.com" \
-      --assert status=200 \
-      --assert max_latency=1000 \
+      --threshold "success_rate>=99" \
+      --threshold "p95_latency<1000" \
       --formats csv \
       --quiet
 ```
@@ -1897,9 +1931,8 @@ barrier and merge.
 
 ```bash
 # 1. Pick the barrier — prints the epoch to paste onto every node.
-net-benchmark http load-test -t https://example.com \
-  --duration 60 --start-delay 120 --quiet
-# [i]   Start barrier: 1754320000.000 (epoch seconds, UTC)
+echo $(( $(date +%s) + 120 ))
+# 1754320000
 
 # 2. Every node: IDENTICAL --start-at, its own labels and rate share.
 net-benchmark http load-test -t https://example.com \
@@ -2127,7 +2160,7 @@ net-benchmark helps you:
 - 🏅 **Grade against published rubrics** — SSL Labs' own Server Rating Guide and the Server Side TLS (TLSRef, formerly Mozilla) guidelines, both scored against their actual current published documents, not an approximation
 - 🔬 **Certificate Transparency, linting, and fingerprinting** — SCT/log trust status, CA/Browser Forum Baseline Requirements linting (`[lint]` extra), JARM server fingerprinting, real-browser client simulation
 - 📬 **Check STARTTLS explicitly** — SMTP, IMAP, POP3, FTP, LDAP, with an override for non-standard ports
-- 🚦 **Gate CI on policy** — `--threshold` fails the build on an expiring certificate, a hostname mismatch, an unexpected cipher/group, or a deprecated version, per target
+- 🚦 **Gate CI on policy** — `--threshold` fails the build on an expiring certificate, a hostname mismatch, an unexpected cipher/group, or a deprecated version, per target. With policy options such as `--expected-cipher`, use `--threshold 'success_rate>=100'`
 
 ##### Perfect For
 
@@ -2150,8 +2183,10 @@ net-benchmark ssl check \
   --formats csv,excel
 ```
 
-Results are saved to `./benchmark_results/` — a non-zero exit code means a
-`--threshold` failed, which is what makes this usable as a CI step.
+Results are saved to `./benchmark_results/`. Exit code `1` means that a `--threshold`
+failed, which is what makes this usable as a CI step. Without a `--threshold` the exit
+code is `0` even if no target answered. Policy options such as `--expected-issuer` fail
+the build only together with `--threshold 'success_rate>=100'`.
 
 ---
 
@@ -2202,7 +2237,7 @@ net-benchmark ssl check --targets mail.example.com --all-ports \
 net-benchmark ssl check --targets mail.example.com:2525 --starttls smtp
 
 # What breaks at the next quarterly renewal?
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 
 # CI gate: fail the build on any expiring or deprecated-TLS target
 net-benchmark ssl check --targets ./targets.txt \

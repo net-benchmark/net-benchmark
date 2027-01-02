@@ -77,11 +77,12 @@ net-benchmark dns generate-config --category performance --output performance_te
 net-benchmark dns generate-config --category privacy --output privacy_audit.yaml
 ```
 
-Then pass the generated file to a benchmark run:
+No command reads this file yet. Pass its values on the command line:
 
 ```bash
 net-benchmark dns benchmark \
-  --resolvers privacy_audit.yaml \
+  --resolvers 9.9.9.9,1.1.1.1 \
+  --domains google.com,github.com \
   --formats csv
 ```
 

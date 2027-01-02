@@ -118,11 +118,12 @@ net-benchmark dns benchmark --use-defaults --doh --dot
 # ERROR: --doh and --dot are mutually exclusive.
 
 # --doh-url count must match --resolvers count
-net-benchmark dns benchmark --resolvers "Cloudflare,Google" --doh \
+net-benchmark dns benchmark --resolvers "Cloudflare,Google" \
+  --domains google.com --doh \
   --doh-url "https://cloudflare-dns.com/dns-query"
 # ERROR: --doh-url has 1 URL(s) but --resolvers has 2 resolver(s). Counts must match.
 
 # Custom IP with --doh requires --doh-url
-net-benchmark dns benchmark --resolvers "192.168.1.1" --doh
+net-benchmark dns benchmark --resolvers "192.168.1.1" --domains google.com --doh
 # ERROR: --doh requires a DoH URL for: 192.168.1.1. Use --doh-url to supply them explicitly.
 ```

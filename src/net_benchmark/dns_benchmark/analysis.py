@@ -111,22 +111,25 @@ class BenchmarkAnalyzer:
                 p95_latency = float(successful_latencies.quantile(0.95))
                 p99_latency = float(successful_latencies.quantile(0.99))
 
-                # Calculate jitter (variance in latency)
-                jitter = (
-                    float(np.std(np.diff(latencies_array)))
-                    if len(latencies_array) > 1
-                    else 0.0
-                )
+                # --- 0.6.3: one query cannot vary. Its standard deviation is
+                # NaN, and max(0, NaN) is 0, the worst score. Same rule as
+                # HTTPAnalyzer.
+                if len(latencies_array) == 1:
+                    jitter = 0.0
+                    consistency_score = 100.0
+                else:
+                    # Calculate jitter (variance in latency)
+                    jitter = float(np.std(np.diff(latencies_array)))
 
-                # Consistency score (inverse of coefficient of variation)
-                cv = std_latency / avg_latency if avg_latency > 0 else 0
-                consistency_score = max(0, 100 - (cv * 100))
+                    # Consistency score (inverse of coefficient of variation)
+                    cv = std_latency / avg_latency if avg_latency > 0 else 0
+                    consistency_score = max(0, 100 - (cv * 100))
             else:
                 min_latency = max_latency = avg_latency = median_latency = (
                     std_latency
                 ) = float("nan")
-                p95_latency = p99_latency = jitter = 0.0
-                consistency_score = 0.0
+                # --- 0.6.3: NaN here too. 0.0 reads as a perfect measurement.
+                p95_latency = p99_latency = jitter = consistency_score = float("nan")
 
             stats = ResolverStats(
                 resolver_name=resolver_name,
@@ -166,7 +169,10 @@ class BenchmarkAnalyzer:
             overall_median_latency = float(successful_latencies.median())
             overall_std_latency = float(successful_latencies.std())
         else:
-            overall_avg_latency = overall_median_latency = overall_std_latency = 0.0
+            # --- 0.6.3: nothing was measured, and 0.0 would read as 0 ms
+            overall_avg_latency = overall_median_latency = overall_std_latency = float(
+                "nan"
+            )
 
         # Rank resolvers by average latency
         resolver_stats = self.get_resolver_statistics()
@@ -225,12 +231,20 @@ class BenchmarkAnalyzer:
                 "total_queries": total,
                 "successful_queries": success,
                 "success_rate": rate,
-                "min_latency": float(latencies.min()) if len(latencies) else 0.0,
-                "avg_latency": float(latencies.mean()) if len(latencies) else 0.0,
-                "median_latency": float(latencies.median()) if len(latencies) else 0.0,
-                "max_latency": float(latencies.max()) if len(latencies) else 0.0,
+                "min_latency": (
+                    float(latencies.min()) if len(latencies) else float("nan")
+                ),
+                "avg_latency": (
+                    float(latencies.mean()) if len(latencies) else float("nan")
+                ),
+                "median_latency": (
+                    float(latencies.median()) if len(latencies) else float("nan")
+                ),
+                "max_latency": (
+                    float(latencies.max()) if len(latencies) else float("nan")
+                ),
                 "p95_latency": (
-                    float(latencies.quantile(0.95)) if len(latencies) else 0.0
+                    float(latencies.quantile(0.95)) if len(latencies) else float("nan")
                 ),
                 "fastest_resolver": fastest_resolver,
                 "slowest_resolver": slowest_resolver,
@@ -253,9 +267,13 @@ class BenchmarkAnalyzer:
                     "total_queries": total,
                     "successful_queries": success,
                     "success_rate": rate,
-                    "avg_latency": float(latencies.mean()) if len(latencies) else 0.0,
+                    "avg_latency": (
+                        float(latencies.mean()) if len(latencies) else float("nan")
+                    ),
                     "p95_latency": (
-                        float(latencies.quantile(0.95)) if len(latencies) else 0.0
+                        float(latencies.quantile(0.95))
+                        if len(latencies)
+                        else float("nan")
                     ),
                 }
             )
@@ -282,12 +300,16 @@ class BenchmarkAnalyzer:
                     "total_queries": total,
                     "successful_queries": success,
                     "success_rate": rate,
-                    "avg_latency": float(latencies.mean()) if len(latencies) else 0.0,
+                    "avg_latency": (
+                        float(latencies.mean()) if len(latencies) else float("nan")
+                    ),
                     "median_latency": (
-                        float(latencies.median()) if len(latencies) else 0.0
+                        float(latencies.median()) if len(latencies) else float("nan")
                     ),
                     "p95_latency": (
-                        float(latencies.quantile(0.95)) if len(latencies) else 0.0
+                        float(latencies.quantile(0.95))
+                        if len(latencies)
+                        else float("nan")
                     ),
                     "dnssec_validated_queries": dnssec_validated,
                     "dnssec_validation_rate": (

@@ -19,9 +19,10 @@ net-benchmark dns benchmark \
 
 ```bash
 # Test new DNS provider before switching
+# (dns-providers.json lists both the current and the new resolvers)
 net-benchmark dns benchmark \
-  --resolvers current-dns.json,new-dns.json \
-  --use-defaults \
+  --resolvers dns-providers.json \
+  --domains business-domains.txt \
   --dnssec-validate \
   --output migration-report/ \
   --formats csv,excel
@@ -35,10 +36,10 @@ net-benchmark dns benchmark \
 
 ```bash
 # Compare Pi-hole against public resolvers
-net-benchmark dns compare \
-  --resolvers pihole.local,1.1.1.1,8.8.8.8,9.9.9.9 \
+# (192.168.1.2 is the IP address of your Pi-hole)
+net-benchmark dns compare 192.168.1.2 1.1.1.1 8.8.8.8 9.9.9.9 \
   --domains common-sites.txt \
-  --rounds 10
+  --iterations 10
 ```
 
 **Result:** Data-driven proof your self-hosted DNS is faster (or not!).

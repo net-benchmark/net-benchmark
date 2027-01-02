@@ -24,7 +24,7 @@ store.
 from __future__ import annotations
 
 import csv
-import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -54,6 +54,7 @@ from net_benchmark.ssl_check.enumeration import (
     EnumerationResult,
 )
 from net_benchmark.ssl_check.topology import MultiCertGroup
+from net_benchmark.utils.helpers import format_latency, to_json
 
 __all__ = [
     "HostGrade",
@@ -153,11 +154,13 @@ _VERSION_RANK = {
 
 
 def _highest_supported_version(enumeration: EnumerationResult) -> Optional[str]:
-    supported = [v for v in enumeration.versions if v.supported]
-    if not supported:
+    """--- 0.6.3: None as well when a newer version could not be tested, since
+    the highest one is then unknown."""
+    candidates = [v for v in enumeration.versions if v.supported is not False]
+    if not candidates:
         return None
-    highest = max(supported, key=lambda v: _VERSION_RANK.get(v.version, -1))
-    return highest.version.value
+    highest = max(candidates, key=lambda v: _VERSION_RANK.get(v.version, -1))
+    return highest.version.value if highest.supported else None
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +539,8 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     len(result.deep_introspection.tls13_ciphers.suites)
                     if result.deep_introspection is not None
                     and result.deep_introspection.tls13_ciphers is not None
+                    # --- 0.6.3: empty when the probe failed, here and below
+                    and result.deep_introspection.tls13_ciphers.error is None
                     else None
                 ),
                 "dhe_key_reuse": (
@@ -548,6 +553,7 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     bool(result.deep_introspection.named_groups.post_quantum_groups)
                     if result.deep_introspection is not None
                     and result.deep_introspection.named_groups is not None
+                    and result.deep_introspection.named_groups.error is None
                     else None
                 ),
                 "vulnerability_flags_set": (
@@ -651,6 +657,8 @@ def _raw_rows(results: Sequence[SSLResult]) -> List[Dict[str, Any]]:
                     else None
                 ),
                 "error_message": result.error_message,
+                # --- 0.6.3: last, so that the position of no other column moves.
+                "deprecated_tls_supported": result.deprecated_tls_supported,
             }
         )
     return rows
@@ -782,6 +790,9 @@ class SSLExcelExporter:
         analyzer: SSLAnalyzer,
         branding: Optional[ReportBranding] = None,
     ) -> None:
+        # --- 0.6.3: a rate or a timing that was not measured is NaN, and so is a
+        # percentile withheld for too few samples (item 57). Both give a blank
+        # cell; a 0.00 in a spreadsheet is read as a measurement.
         rows: List[Dict[str, Any]] = []
         for stats in analyzer.get_target_statistics():
             rows.append(
@@ -792,21 +803,18 @@ class SSLExcelExporter:
                     "Compliant": stats.successful_checks,
                     "Success %": round(stats.success_rate, 2),
                     "Handshake avg ms": round(stats.avg_latency, 2),
-                    # Blank, not 0.00, when percentiles were withheld for too
-                    # few samples (item 57). A 0.00 in a spreadsheet is read as
-                    # a measurement and no reader would know it was withheld.
-                    "Handshake p95 ms": (
-                        None
-                        if stats.percentiles_refused
-                        else round(stats.p95_latency, 2)
-                    ),
+                    "Handshake p95 ms": round(stats.p95_latency, 2),
                     "TLS 1.3 %": round(stats.tls13_rate, 1),
                     "Deprecated TLS %": round(stats.deprecated_tls_rate, 1),
                     "Forward secrecy %": round(stats.forward_secrecy_rate, 1),
                     "Hostname match %": round(stats.hostname_match_rate, 1),
                     "Days remaining": stats.cert_expiry_days_min,
                     "Expiry alert": stats.worst_expiry_alert,
-                    "Handshake bytes": round(stats.avg_handshake_bytes),
+                    "Handshake bytes": (
+                        round(stats.avg_handshake_bytes)
+                        if math.isfinite(stats.avg_handshake_bytes)
+                        else None
+                    ),
                     "Chain bytes": stats.avg_chain_bytes,
                 }
             )
@@ -1012,7 +1020,7 @@ class SSLExcelExporter:
             entries.append(("A3", "A4", path))
             paths.append(path)
 
-        measured = [s for s in stats_list if s.measured_checks > 0]
+        measured = [s for s in stats_list if math.isfinite(s.avg_latency)]
         if measured:
             path = os.path.join(temp_dir, "ssl_handshake.png")
             generate_bar_chart(
@@ -1091,7 +1099,7 @@ class SSLExportBundle:
                 for entry in entries
             ]
         with open(output_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, default=str)
+            handle.write(to_json(payload, default=str))
 
     @staticmethod
     def export_threshold_results(
@@ -1174,11 +1182,11 @@ class SSLPDFExporter:
             "<tr>"
             f"<td>{s.target}</td>"
             f"<td>{s.measured_checks}/{s.total_checks}</td>"
-            f"<td>{s.avg_latency:.1f}</td>"
-            f"<td>{'' if s.percentiles_refused else f'{s.p95_latency:.1f}'}</td>"
+            f"<td>{format_latency(s.avg_latency, unit='', decimals=1)}</td>"
+            f"<td>{format_latency(s.p95_latency, unit='', decimals=1)}</td>"
             f"<td>{s.cert_expiry_days_min if s.cert_expiry_days_min is not None else '—'}</td>"
             f"<td class='{s.worst_expiry_alert}'>{s.worst_expiry_alert}</td>"
-            f"<td>{s.tls13_rate:.0f}%</td>"
+            f"<td>{format_latency(s.tls13_rate, unit='%', decimals=0)}</td>"
             "</tr>"
             for s in stats_list
         )

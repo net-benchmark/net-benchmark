@@ -16,6 +16,7 @@ output that would need its own command and its own exporters.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import replace as dataclass_replace
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from net_benchmark.ssl_check.core import (
     TargetManager,
     evaluate_policy,
     parse_resolve_flags,
+    unused_resolve_flags,
 )
 from net_benchmark.ssl_check.exporters import (
     SSLCSVExporter,
@@ -53,7 +55,7 @@ from net_benchmark.ssl_check.handshake import StartTLSProtocol, TLSVersion
 from net_benchmark.ssl_check.topology import (
     detect_virtual_hosting as compute_virtual_hosting_groups,
 )
-from net_benchmark.utils.helpers import create_progress_bar
+from net_benchmark.utils.helpers import create_progress_bar, reject_with_defaults
 from net_benchmark.utils.messages import error, info, success, summary_box, warning
 
 # ── SSL command group ───────────────────────────────────────────────────────
@@ -116,7 +118,9 @@ def _parse_ports(raw: Optional[str], all_ports: bool) -> List[int]:
     both are given, since an explicit list is a more specific instruction than
     a broad default and should win rather than be silently ignored.
     """
-    if raw:
+    # --- 0.6.3: `--ports "$PORTS"` with PORTS unset is a mistake to report. Only
+    # port 443 was checked, and a gate passed for ports nobody looked at.
+    if raw is not None:
         ports: List[int] = []
         for part in raw.split(","):
             part = part.strip()
@@ -126,7 +130,9 @@ def _parse_ports(raw: Optional[str], all_ports: bool) -> List[int]:
                 ports.append(int(part))
             except ValueError:
                 raise click.UsageError(f"invalid port {part!r} in --ports")
-        return ports or [443]
+        if not ports:
+            raise click.UsageError("--ports is empty. Give at least one port.")
+        return ports
     if all_ports:
         return list(DEFAULT_SCAN_PORTS)
     return [443]
@@ -143,6 +149,60 @@ def _parse_tls_version(raw: Optional[str], flag_name: str) -> Optional[TLSVersio
             return member
     valid = ", ".join(m.value for m in TLSVersion if m is not TLSVersion.UNKNOWN)
     raise click.UsageError(f"invalid {flag_name} {raw!r}. Use one of: {valid}")
+
+
+# --- 0.6.3: FloatRange lets NaN through, because every comparison with it is
+# False, and asyncio then crashes on it.
+def _seconds(
+    ctx: click.Context, param: click.Parameter, value: Optional[float]
+) -> Optional[float]:
+    if value is not None and math.isnan(value):
+        raise click.BadParameter(f"{value} is not a number of seconds.")
+    return value
+
+
+_SECONDS = click.FloatRange(min=0, min_open=True)
+
+
+# --- 0.6.3: options that do nothing unless another option is set
+def _reject_ignored_options(
+    *,
+    require_valid_chain: bool,
+    verify_chain: bool,
+    use_defaults: bool,
+    resolve_specs: Sequence[str],
+    ports: Optional[str],
+    port_list: Sequence[int],
+    expected_issuer: Optional[str],
+) -> None:
+    """Refuse an option that would be ignored in a way that lets a gate pass.
+
+    Only options whose missing partner can turn a failing run into a passing
+    one belong here: a required check that never runs, or an address or port
+    that is never contacted. An option that merely has no effect on the
+    verdict, such as --chain-timeout without --verify-chain, is accepted.
+    """
+    if require_valid_chain and not verify_chain:
+        raise click.UsageError(
+            "--require-valid-chain requires --verify-chain: without it the "
+            "chain is never checked."
+        )
+    if expected_issuer is not None and not expected_issuer.strip():
+        raise click.UsageError(
+            "--expected-issuer is empty, which every certificate matches."
+        )
+    if use_defaults and resolve_specs:
+        raise click.UsageError(
+            "--resolve cannot be used with --use-defaults: the built-in targets "
+            "are never pinned. Use --targets instead."
+        )
+    if use_defaults and len(set(port_list)) > 1:
+        # An explicit --ports wins over --all-ports, so it is the one to name.
+        option = "--ports with more than one port" if ports else "--all-ports"
+        raise click.UsageError(
+            f"{option} cannot be used with --use-defaults: the built-in targets "
+            "are checked on one port only. Use --targets instead."
+        )
 
 
 def _parse_as_of(raw: Optional[str]) -> Optional[datetime]:
@@ -212,14 +272,15 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     "--ports",
     default=None,
     help="Comma-separated ports applied to targets with no explicit port. "
-    "Default: 443.",
+    "Default: 443. With --use-defaults, one port only.",
 )
 @click.option(
     "--all-ports",
     is_flag=True,
     help=f"Scan the common TLS/STARTTLS port set "
     f"({', '.join(str(p) for p in DEFAULT_SCAN_PORTS)}) for targets with no "
-    "explicit port. Overridden by an explicit --ports.",
+    "explicit port. Overridden by an explicit --ports. Not available with "
+    "--use-defaults.",
 )
 @click.option(
     "--resolve",
@@ -227,7 +288,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     multiple=True,
     default=None,
     help="Pin a target to an IP without DNS lookup: 'host:port:ip' "
-    "(repeatable). IPv6 addresses are supported.",
+    "(repeatable). IPv6 addresses are supported. Not available with "
+    "--use-defaults.",
 )
 @click.option(
     "--starttls",
@@ -241,24 +303,35 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 # ── transport ──
 @click.option(
     "--connect-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="TCP connect timeout (s).",
 )
 @click.option(
     "--handshake-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=15.0,
     show_default=True,
     help="TLS handshake timeout (s).",
 )
 @click.option(
     "--starttls-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=15.0,
     show_default=True,
     help="Plaintext STARTTLS negotiation timeout (s).",
 )
 @click.option(
-    "--max-concurrent", default=20, show_default=True, help="Maximum concurrent checks."
+    "--max-concurrent",
+    # --- 0.6.3: no check can start with 0, so the run never ended.
+    type=click.IntRange(min=1),
+    default=20,
+    show_default=True,
+    help="Maximum concurrent checks.",
 )
 @click.option(
     "--retries",
@@ -416,6 +489,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--chain-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each AIA certificate fetch.",
@@ -439,7 +514,7 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
     "--require-valid-chain",
     is_flag=True,
     help="Flag a certificate whose chain did not validate against the "
-    "trust store. Only meaningful with --verify-chain; ignored otherwise.",
+    "trust store. Requires --verify-chain.",
 )
 # ── revocation (roadmap discussion #45, SSL items 17-18) ──
 @click.option(
@@ -452,12 +527,16 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--ocsp-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each OCSP responder query.",
 )
 @click.option(
     "--crl-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Timeout in seconds for each CRL fetch.",
@@ -530,6 +609,7 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--crypto-executor-workers",
+    type=click.IntRange(min=1),
     default=10,
     show_default=True,
     help="Thread pool size for --deep-introspection (CryptoLyzer is "
@@ -600,6 +680,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--jarm-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=20.0,
     show_default=True,
     help="Per-target timeout in seconds for --jarm.",
@@ -642,6 +724,8 @@ def _parse_starttls_override(raw: Optional[str]) -> Optional[StartTLSProtocol]:
 )
 @click.option(
     "--zero-rtt-timeout",
+    type=_SECONDS,
+    callback=_seconds,
     default=10.0,
     show_default=True,
     help="Per-connection timeout in seconds for --measure-0rtt.",
@@ -766,6 +850,7 @@ def check(
     # a clean run that found nothing wrong. Given this tool is run mostly in
     # CI/CD, a config typo silently reporting success is worse than a script
     # that has to handle a nonzero exit it wasn't expecting.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
         raise click.UsageError("Provide --targets or use --use-defaults.")
 
@@ -783,6 +868,18 @@ def check(
     tls_floor = _parse_tls_version(min_tls_version, "--min-tls-version")
     evaluation_instant = _parse_as_of(as_of)
     starttls_forced = _parse_starttls_override(starttls_override)
+    _reject_ignored_options(
+        require_valid_chain=require_valid_chain,
+        verify_chain=verify_chain,
+        use_defaults=use_defaults,
+        resolve_specs=resolve_specs,
+        ports=ports,
+        port_list=port_list,
+        expected_issuer=expected_issuer,
+    )
+    # --- 0.6.3: before the first connection. A mistyped metric was reported only
+    # after the whole scan.
+    parsed_thresholds = _parse_thresholds(thresholds)
 
     # ── parse targets ───────────────────────────────────────────────────
     try:
@@ -800,6 +897,11 @@ def check(
                 targets, ports=port_list, resolve_map=resolve_map
             )
             target_list = manager.targets
+            if unused := unused_resolve_flags(resolve_specs, target_list):
+                raise click.UsageError(
+                    f"--resolve {unused[0]} is not used by any target. Check the "
+                    "host name, or remove a second pin for the same host and port."
+                )
             if not quiet:
                 click.echo(success(f"Loaded {len(target_list)} targets"))
         # --starttls overrides the per-port guess from starttls_for_port()
@@ -883,6 +985,9 @@ def check(
             san_audit_max_entries=san_audit_max_entries,
             measure_zero_rtt=measure_0rtt,
             zero_rtt_timeout=zero_rtt_timeout,
+            check_deprecated_tls=any(
+                t.metric == "deprecated_tls_rate" for t in parsed_thresholds
+            ),
         )
 
         progress_bar = None
@@ -957,6 +1062,12 @@ def check(
 
         if not quiet:
             expiry_min = overall.get("cert_expiry_days_min")
+
+            # --- 0.6.3: "Weak keys: 0" reads as a clean result, so a count is
+            # shown only if there was a handshake or a certificate to assess.
+            def _count(key: str) -> str:
+                return "N/A" if overall[key] is None else str(overall[key])
+
             summary_lines = [
                 f"Total targets:     {overall['total_checks']}",
                 f"Measured:          {overall['measured_checks']}",
@@ -964,11 +1075,11 @@ def check(
                 f"of {overall['policy_evaluated_checks']} evaluated",
                 f"Certificates seen: {overall['certificates_observed']}",
                 f"Soonest expiry:    "
-                f"{f'{expiry_min} days' if expiry_min is not None else 'n/a'}",
-                f"Deprecated TLS:    {overall['deprecated_tls_targets']}",
-                f"Weak keys:         {overall['weak_key_targets']}",
-                f"Expired certs:     {overall['expired_targets']}",
-                f"Hostname mismatch: {overall['hostname_mismatch_targets']}",
+                f"{f'{expiry_min} days' if expiry_min is not None else 'N/A'}",
+                f"Deprecated TLS:    " f"{_count('deprecated_tls_targets')}",
+                f"Weak keys:         " f"{_count('weak_key_targets')}",
+                f"Expired certs:     " f"{_count('expired_targets')}",
+                f"Hostname mismatch: " f"{_count('hostname_mismatch_targets')}",
             ]
             click.echo(summary_box(summary_lines))
 
@@ -985,7 +1096,6 @@ def check(
             create_progress_bar(export_count, "Exporting") if not quiet else None
         )
 
-        parsed_thresholds = _parse_thresholds(thresholds)
         threshold_report: Dict[str, List[ThresholdResult]] = {}
         if parsed_thresholds:
             threshold_report = analyzer.get_thresholds_report(parsed_thresholds)

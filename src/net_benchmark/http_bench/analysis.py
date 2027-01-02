@@ -322,7 +322,7 @@ def parse_threshold(spec: str) -> Threshold:
 
 
 # --- 0.5.2: metrics computed from COMPLETED requests only. When a run has
-# zero successful requests, TargetStats reports 0.0 for every one of them
+# zero successful requests, TargetStats reports NaN or 0.0 for every one of them
 # (there is nothing to average), and 0.0 satisfies any `<` threshold. A CI
 # gate would therefore go green precisely when every single request failed —
 # the worst possible outcome for a gate. build_metric_namespace() omits these
@@ -782,8 +782,8 @@ class TargetStats:
     # This is the sample count (and denominator) behind every latency, TTFB,
     # phase-timing, protocol and size field above. responded_requests >=
     # successful_requests always; the gap is unexpected_status_rate as a
-    # count. When this is 0 the latency fields have no samples and
-    # min/max/avg/median are NaN.
+    # count. When this is 0 the latency fields have no samples and every
+    # *_latency field, jitter and consistency_score are NaN.
     responded_requests: int = 0
 
     # Byte totals across completed requests. Sums, not averages — these are
@@ -805,9 +805,16 @@ class TargetStats:
         Unknown keys are ignored rather than raising, so a newer worker can
         report to an older collector — the extra fields simply are not merged.
         Missing keys fall back to the dataclass defaults.
+
+        --- 0.6.3: the JSON bundle writes null where a float has no value, and
+        merge-load-test accepts that bundle, so null becomes NaN again here.
         """
-        known = {f.name for f in dataclass_fields(cls)}
+        fields = dataclass_fields(cls)
+        known = {f.name for f in fields}
         kwargs: Dict[str, Any] = {k: v for k, v in d.items() if k in known}
+        for f in fields:
+            if f.type in (float, "float") and kwargs.get(f.name, 0.0) is None:
+                kwargs[f.name] = float("nan")
         hist = kwargs.get("latency_histogram")
         if isinstance(hist, dict):
             kwargs["latency_histogram"] = LatencyHistogram.from_dict(hist)
@@ -1038,9 +1045,8 @@ class HTTPAnalyzer:
                     consistency = max(0.0, 100.0 - cv * 100.0)
             else:
                 min_l = max_l = avg_l = med_l = std_l = float("nan")
-                p95_l = p99_l = 0.0
-                jitter = 0.0
-                consistency = 0.0
+                # --- 0.6.3: NaN here too. 0.0 reads as a perfect measurement.
+                p95_l = p99_l = jitter = consistency = float("nan")
 
             avg_ttfb = float(ttfb_vals.mean()) if len(ttfb_vals) > 0 else 0.0
             p95_ttfb = float(ttfb_vals.quantile(0.95)) if len(ttfb_vals) > 0 else 0.0

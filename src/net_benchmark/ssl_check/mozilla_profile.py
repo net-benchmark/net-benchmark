@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +57,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
-from net_benchmark.ssl_check.grading import normalize_version
+from net_benchmark.ssl_check.grading import (
+    normalize_version,
+    untested_ciphers,
+    untested_versions,
+)
 
 if TYPE_CHECKING:
     from net_benchmark.ssl_check.core import SSLResult
@@ -82,18 +87,22 @@ _CURVE_NAME_ALIASES = {"secp256r1": "prime256v1"}
 # Native (not RSA-equivalent — grading.py's conversion is for a different
 # table with different units) curve bit sizes, for comparison against the
 # guidelines' own ecdh_param_size field.
-_NATIVE_CURVE_BITS = {
-    "SECP521R1": 521,
-    "SECP384R1": 384,
-    "X448": 448,
-    "SECP256R1": 256,
-    "PRIME256V1": 256,
-    "X25519": 256,
-}
+# --- 0.6.3: the size is read from the name. A table with the common curves only
+# made a server with secp224r1 compliant, because an unlisted curve was skipped.
+_CURVE_SIZE_IN_NAME = re.compile(r"(?:SEC[PT]|BRAINPOOLP|PRIME)(\d+)")
+# The number in these names is not the size the guidelines count.
+_NATIVE_CURVE_BITS = {"X448": 448, "X25519": 256}
 
 
 def _native_curve_bits(name: str) -> Optional[int]:
+    """Size of the elliptic curve in a group name, None if there is none.
+
+    A hybrid group ("SECP256R1_ML_KEM_768") counts with its curve. FFDHE and pure
+    post-quantum groups have no curve.
+    """
     upper = name.upper()
+    if match := _CURVE_SIZE_IN_NAME.search(upper):
+        return int(match.group(1))
     for key, bits in _NATIVE_CURVE_BITS.items():
         if key in upper:
             return bits
@@ -213,6 +222,12 @@ def evaluate_profile(
     """
     violations: List[ProfileViolation] = []
     evaluated_anything = False
+    # --- 0.6.3: neither a "missing" version nor a clean one, so named instead.
+    untested = untested_versions(result)
+    not_evaluated = [f"tls_versions — {gap}" for gap in untested.values()]
+    if skipped := untested_ciphers(result):
+        not_evaluated.append(f"ciphers — not tested: {', '.join(skipped)}")
+    not_evaluated.extend(_NOT_EVALUATED)
 
     # --- TLS versions ------------------------------------------------------
     observed_versions: Set[str] = set()
@@ -236,7 +251,7 @@ def evaluate_profile(
             v for raw in observed_versions if (v := normalize_version(raw))
         }
         extra = normalised_observed - required_versions
-        missing = required_versions - normalised_observed
+        missing = required_versions - normalised_observed - set(untested)
         if extra:
             violations.append(
                 ProfileViolation(
@@ -257,7 +272,9 @@ def evaluate_profile(
     # --- TLS 1.2-and-below ciphers (Modern has none to check — TLS 1.3 only) --
     allowed_ciphers = set(spec.get("ciphers", {}).get("openssl", []))
     if allowed_ciphers and result.enumeration is not None:
-        evaluated_anything = True
+        # --- 0.6.3: a target that was never reached has not passed this check.
+        if any(c.supported is not None for c in result.enumeration.ciphers):
+            evaluated_anything = True
         observed_ciphers = {c.name for c in result.enumeration.supported_ciphers}
         disallowed = observed_ciphers - allowed_ciphers
         if disallowed:
@@ -413,7 +430,7 @@ def evaluate_profile(
         profile_name=profile_name,
         compliant=compliant,
         violations=violations,
-        not_evaluated=list(_NOT_EVALUATED),
+        not_evaluated=not_evaluated,
     )
 
 

@@ -37,7 +37,7 @@ costume.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
@@ -53,8 +53,10 @@ from net_benchmark.http_bench.analysis import (
     thresholds_passed,
 )
 from net_benchmark.ssl_check.certificate import (
+    CertificateInfo,
     ExpiryAlert,
     HostnameMatch,
+    KeyType,
     LifetimeVerdict,
 )
 from net_benchmark.ssl_check.core import SSLResult
@@ -75,24 +77,61 @@ __all__ = [
 ]
 
 
-# Metrics computed from handshake samples. Dropped from the namespace when a
-# target produced none, so a threshold against them fails loudly instead of
-# passing against a 0.0 that means "never measured". Same rule and same reason
-# as SAMPLE_DEPENDENT_METRICS in http_bench.analysis.
-SSL_SAMPLE_DEPENDENT_METRICS: FrozenSet[str] = frozenset(
+# Withheld when too few samples were collected (item 57).
+_PERCENTILE_METRICS: FrozenSet[str] = frozenset(
     {
-        "min_handshake_ms",
-        "max_handshake_ms",
-        "avg_handshake_ms",
+        "median_latency",
+        "p95_latency",
+        "p99_latency",
         "median_handshake_ms",
         "p95_handshake_ms",
         "p99_handshake_ms",
-        "jitter",
-        "consistency_score",
-        "avg_tcp_connect_ms",
-        "avg_handshake_bytes",
     }
 )
+
+# Metrics computed from handshake timings.
+_TIMING_METRICS: FrozenSet[str] = _PERCENTILE_METRICS | {
+    "min_latency",
+    "max_latency",
+    "avg_latency",
+    "min_handshake_ms",
+    "max_handshake_ms",
+    "avg_handshake_ms",
+    "jitter",
+    "consistency_score",
+}
+
+# Metrics that need a completed handshake. Dropped from the namespace when a
+# target completed none, so a threshold against them fails loudly instead of
+# passing against a 0.0 that means "never measured". Same rule and same reason
+# as SAMPLE_DEPENDENT_METRICS in http_bench.analysis.
+#
+# --- 0.6.3: every such metric is listed, rates included. `weak_key_rate==0`
+# passed for a host that did not answer. Only the counts of checks, success_rate
+# and failure_rate mean something without a handshake.
+SSL_SAMPLE_DEPENDENT_METRICS: FrozenSet[str] = _TIMING_METRICS | {
+    "avg_dns_ms",
+    "avg_tcp_connect_ms",
+    "avg_starttls_ms",
+    "avg_handshake_bytes",
+    "latency_overflow_count",
+    "tls13_rate",
+    "deprecated_tls_rate",
+    "forward_secrecy_rate",
+    "hostname_match_rate",
+    "weak_key_rate",
+    "weak_signature_rate",
+    "self_signed_rate",
+    "expired_rate",
+    "must_staple_rate",
+    "revocation_source_rate",
+    "lifetime_compliant_rate",
+    "lifetime_fails_next_renewal_rate",
+}
+
+# Signature algorithms without a separate hash. For any other algorithm a
+# missing hash means that the signature was not assessed.
+_HASHLESS_SIGNATURES: FrozenSet[str] = frozenset({"ed25519", "ed448"})
 
 
 # ---------------------------------------------------------------------------
@@ -184,9 +223,12 @@ class HostStats:
     latency_histogram: Optional[LatencyHistogram] = None
     latency_overflow_count: int = 0
     # Set when every measured check refused percentiles for too few samples
-    # (item 57). The percentile fields are 0.0 in that case and must not be
-    # read as measurements.
+    # (item 57). The percentile fields are NaN in that case.
     percentiles_refused: bool = False
+    # --- 0.6.3: metrics this target gave no data for although it was measured,
+    # such as avg_starttls_ms on an implicit TLS port. Their fields are NaN, and
+    # the metric namespace leaves them out.
+    unmeasured_metrics: FrozenSet[str] = frozenset()
 
     # --- expiry alert tiers (item 42) ---
     # Counts by level. UNKNOWN rows are targets where no certificate was seen;
@@ -261,10 +303,9 @@ def build_ssl_metric_namespace(
     evaluate identical expressions against identical definitions, which is
     also what the SaaS grading layer consumes.
 
-    Sample-dependent metrics are dropped when nothing was measured, and
-    `cert_expiry_days` is omitted when no certificate was seen, so
-    `--threshold 'cert_expiry_days>30'` against an unreachable host fails with
-    a reason rather than passing against a fabricated zero.
+    A metric without data is left out, so a threshold on it fails with a reason
+    rather than passing against a fabricated zero: `cert_expiry_days>30` or
+    `weak_key_rate==0` against an unreachable host, for example.
     """
     namespace: Dict[str, float] = {
         "total_checks": float(stats.total_checks),
@@ -314,18 +355,13 @@ def build_ssl_metric_namespace(
         for name in SSL_SAMPLE_DEPENDENT_METRICS:
             namespace.pop(name, None)
 
+    for name in stats.unmeasured_metrics:
+        namespace.pop(name, None)
+
     if stats.percentiles_refused:
-        # Item 57 — the percentile fields are 0.0 because too few samples were
-        # collected to report them, and 0.0 would pass every `<` gate ever
-        # written. Dropped so the threshold fails with a reason instead.
-        for name in (
-            "median_latency",
-            "p95_latency",
-            "p99_latency",
-            "median_handshake_ms",
-            "p95_handshake_ms",
-            "p99_handshake_ms",
-        ):
+        # Item 57 — too few samples were collected to report percentiles.
+        # Dropped so the threshold fails with a reason.
+        for name in _PERCENTILE_METRICS:
             namespace.pop(name, None)
 
     # Same metric name HTTP exposes, so a gate means the same thing in both.
@@ -341,6 +377,24 @@ def build_ssl_metric_namespace(
     if extra:
         namespace.update(extra)
     return namespace
+
+
+def _missing_metric_reason(metric: str, stats: HostStats) -> str:
+    """--- 0.6.3: why a known metric is not in this target's namespace.
+
+    `evaluate_thresholds` knows only the HTTP metrics and calls any other one
+    that is absent unknown, which sends the reader to look for a typo.
+    """
+    if stats.measured_checks <= 0:
+        return f"{metric} was not measured: no handshake with this target completed"
+    if metric == "deprecated_tls_rate":
+        return (
+            f"{metric} was not measured: whether the server accepts TLS 1.0 or 1.1 "
+            "could not be determined, see deprecated_tls_error in the JSON export"
+        )
+    if stats.percentiles_refused and metric in _PERCENTILE_METRICS:
+        return f"{metric} was withheld: fewer handshake samples than --min-samples"
+    return f"{metric} was not measured: this target gave no data for it"
 
 
 def ssl_metric_names() -> FrozenSet[str]:
@@ -429,6 +483,22 @@ class SSLAnalyzer:
         for result in self.results:
             certificate = result.certificate
             lifetime = certificate.lifetime if certificate is not None else None
+            # --- 0.6.3: a verdict that was not reached is None, not False, and
+            # is left out of its rate. False would count it as a clean result.
+            version_known = result.tls_version is not TLSVersion.UNKNOWN
+            key_known = certificate is not None and (
+                certificate.public_key.weak
+                or certificate.public_key.key_type is not KeyType.UNKNOWN
+            )
+            signature_known = certificate is not None and (
+                certificate.signature_weak
+                or certificate.signature_hash is not None
+                or (certificate.signature_algorithm or "").lower()
+                in _HASHLESS_SIGNATURES
+            )
+            lifetime_known = (
+                lifetime is not None and lifetime.verdict is not LifetimeVerdict.UNKNOWN
+            )
             rows.append(
                 {
                     "target": result.target,
@@ -446,8 +516,14 @@ class SSLAnalyzer:
                     "dns_ms": result.dns_ms,
                     "tcp_connect_ms": result.tcp_connect_ms,
                     "starttls_ms": result.starttls_ms,
-                    "tls13": result.tls_version is TLSVersion.TLSV1_3,
-                    "tls_deprecated": result.tls_version_deprecated,
+                    "tls13": (
+                        result.tls_version is TLSVersion.TLSV1_3
+                        if version_known
+                        else None
+                    ),
+                    "tls_deprecated": (
+                        self._deprecated_tls(result) if version_known else None
+                    ),
                     "forward_secrecy": result.forward_secrecy,
                     "resumption_supported": result.resumption_supported,
                     "hostname_ok": result.hostname_match is HostnameMatch.MATCH,
@@ -463,38 +539,42 @@ class SSLAnalyzer:
                     ),
                     "expiry_alert": result.expiry_alert.value,
                     "cert_expired": (
-                        lifetime.expired if lifetime is not None else False
+                        lifetime.expired if lifetime is not None else None
                     ),
                     "weak_key": (
                         certificate.public_key.weak
-                        if certificate is not None
-                        else False
+                        if certificate is not None and key_known
+                        else None
                     ),
                     "weak_signature": (
-                        certificate.signature_weak if certificate is not None else False
+                        certificate.signature_weak
+                        if certificate is not None and signature_known
+                        else None
                     ),
                     "self_signed": (
-                        bool(certificate.self_signed)
+                        self._self_signed(certificate)
                         if certificate is not None
-                        else False
+                        else None
                     ),
                     "must_staple": (
                         certificate.revocation.must_staple
                         if certificate is not None
-                        else False
+                        else None
                     ),
                     "revocation_source": (
                         certificate.revocation.has_any_source
                         if certificate is not None
-                        else False
+                        else None
                     ),
                     "lifetime_compliant": (
-                        lifetime is not None
-                        and lifetime.verdict is LifetimeVerdict.COMPLIANT
+                        lifetime.verdict is LifetimeVerdict.COMPLIANT
+                        if lifetime is not None and lifetime_known
+                        else None
                     ),
                     "lifetime_fails_next": (
-                        lifetime is not None
-                        and lifetime.verdict is LifetimeVerdict.FAILS_AT_NEXT_RENEWAL
+                        lifetime.verdict is LifetimeVerdict.FAILS_AT_NEXT_RENEWAL
+                        if lifetime is not None and lifetime_known
+                        else None
                     ),
                     "samples_refused": result.handshake_samples_refused,
                     "sample_count": len(result.handshake_samples_ms),
@@ -506,13 +586,38 @@ class SSLAnalyzer:
     # -- helpers ----------------------------------------------------------
 
     @staticmethod
+    def _deprecated_tls(result: SSLResult) -> Optional[bool]:
+        """--- 0.6.3: does the server accept TLS 1.0 or 1.1? A handshake
+        negotiates the newest shared version, so `tls_version_deprecated` alone
+        is False for a server that still has them enabled.
+
+        Without a check of the older versions, the negotiated version is all that
+        is known. None if there was one and it was inconclusive.
+        """
+        if result.tls_version_deprecated:
+            return True
+        if result.deprecated_tls_supported is not None:
+            return result.deprecated_tls_supported
+        return None if result.deprecated_tls_error is not None else False
+
+    @staticmethod
+    def _self_signed(certificate: CertificateInfo) -> Optional[bool]:
+        """--- 0.6.3: `self_signed` is None unless the certificate names itself
+        as its issuer, since only then is the signature verified. One that names
+        another issuer is not self-signed: that is an answer, not missing data.
+        """
+        return certificate.self_signed if certificate.self_issued else False
+
+    # --- 0.6.3: NaN when there is no data, as in the DNS and HTTP analyzers. 0.0
+    # reads as a measurement: no weak keys, or a handshake that took no time.
+    @staticmethod
     def _rate(numerator: int, denominator: int) -> float:
-        return (numerator / denominator * 100.0) if denominator else 0.0
+        return (numerator / denominator * 100.0) if denominator else float("nan")
 
     @staticmethod
     def _mean(series: "pd.Series[Any]") -> float:
         clean = series.dropna()
-        return float(clean.mean()) if len(clean) else 0.0
+        return float(clean.mean()) if len(clean) else float("nan")
 
     def _merged_histogram(
         self,
@@ -584,10 +689,9 @@ class SSLAnalyzer:
                 avg_latency = float(array.mean())
                 std_latency = float(array.std())
                 if refused:
-                    # Item 57 — percentiles withheld. Left at 0.0 to keep the
-                    # dataclass numeric, and `percentiles_refused` marks them
-                    # so no consumer reads a withheld value as a measurement.
-                    median_latency = p95 = p99 = 0.0
+                    # Item 57 — percentiles withheld. NaN keeps the dataclass
+                    # numeric, and `percentiles_refused` says why.
+                    median_latency = p95 = p99 = float("nan")
                 else:
                     median_latency = float(np.median(array))
                     p95 = float(np.percentile(array, 95))
@@ -601,9 +705,9 @@ class SSLAnalyzer:
                     else 0.0
                 )
             else:
-                min_latency = max_latency = avg_latency = 0.0
-                median_latency = std_latency = p95 = p99 = 0.0
-                jitter = consistency = 0.0
+                min_latency = max_latency = avg_latency = float("nan")
+                median_latency = std_latency = p95 = p99 = float("nan")
+                jitter = consistency = float("nan")
 
             measured = group[measured_mask]
 
@@ -624,9 +728,44 @@ class SSLAnalyzer:
             )
 
             hostname_checked = measured[measured["hostname_checked"].astype(bool)]
-            fs_series = measured["forward_secrecy"].dropna()
-            certs = measured[measured["has_certificate"].astype(bool)]
-            cert_count = len(certs)
+            cert_count = int(measured["has_certificate"].astype(bool).sum())
+
+            # --- 0.6.3: each rate and average is taken over the rows that have a
+            # value. A metric without any is recorded here, so a threshold on it
+            # fails with the reason.
+            rate_series: Dict[str, "pd.Series[Any]"] = {
+                "tls13_rate": measured["tls13"],
+                "deprecated_tls_rate": measured["tls_deprecated"],
+                "forward_secrecy_rate": measured["forward_secrecy"],
+                "hostname_match_rate": hostname_checked["hostname_ok"],
+                "weak_key_rate": measured["weak_key"],
+                "weak_signature_rate": measured["weak_signature"],
+                "self_signed_rate": measured["self_signed"],
+                "expired_rate": measured["cert_expired"],
+                "must_staple_rate": measured["must_staple"],
+                "revocation_source_rate": measured["revocation_source"],
+                "lifetime_compliant_rate": measured["lifetime_compliant"],
+                "lifetime_fails_next_renewal_rate": measured["lifetime_fails_next"],
+            }
+            mean_series: Dict[str, "pd.Series[Any]"] = {
+                "avg_dns_ms": measured["dns_ms"],
+                "avg_tcp_connect_ms": measured["tcp_connect_ms"],
+                "avg_starttls_ms": measured["starttls_ms"],
+            }
+            unmeasured = {
+                name
+                for name, series in {**rate_series, **mean_series}.items()
+                if not series.notna().any()
+            }
+            if not samples:
+                unmeasured |= _TIMING_METRICS
+            rates = {
+                name: self._rate(
+                    int(series.dropna().astype(bool).sum()), int(series.notna().sum())
+                )
+                for name, series in rate_series.items()
+            }
+            means = {name: self._mean(series) for name, series in mean_series.items()}
 
             failure_counts: Dict[str, int] = {}
             for entries in group["policy_failures"]:
@@ -650,49 +789,24 @@ class SSLAnalyzer:
                     p99_latency=p99,
                     jitter=jitter,
                     consistency_score=consistency,
-                    avg_dns_ms=self._mean(measured["dns_ms"]),
-                    avg_tcp_connect_ms=self._mean(measured["tcp_connect_ms"]),
-                    avg_starttls_ms=self._mean(measured["starttls_ms"]),
-                    tls13_rate=self._rate(int(measured["tls13"].sum()), measured_count),
-                    deprecated_tls_rate=self._rate(
-                        int(measured["tls_deprecated"].sum()), measured_count
-                    ),
-                    forward_secrecy_rate=(
-                        self._rate(int(fs_series.sum()), len(fs_series))
-                        if len(fs_series)
-                        else 0.0
-                    ),
+                    avg_dns_ms=means["avg_dns_ms"],
+                    avg_tcp_connect_ms=means["avg_tcp_connect_ms"],
+                    avg_starttls_ms=means["avg_starttls_ms"],
+                    tls13_rate=rates["tls13_rate"],
+                    deprecated_tls_rate=rates["deprecated_tls_rate"],
+                    forward_secrecy_rate=rates["forward_secrecy_rate"],
                     resumption_rate=resumption_rate,
-                    hostname_match_rate=(
-                        self._rate(
-                            int(hostname_checked["hostname_ok"].sum()),
-                            len(hostname_checked),
-                        )
-                        if len(hostname_checked)
-                        else 0.0
-                    ),
-                    weak_key_rate=self._rate(int(certs["weak_key"].sum()), cert_count),
-                    weak_signature_rate=self._rate(
-                        int(certs["weak_signature"].sum()), cert_count
-                    ),
-                    self_signed_rate=self._rate(
-                        int(certs["self_signed"].sum()), cert_count
-                    ),
-                    expired_rate=self._rate(
-                        int(certs["cert_expired"].sum()), cert_count
-                    ),
-                    must_staple_rate=self._rate(
-                        int(certs["must_staple"].sum()), cert_count
-                    ),
-                    revocation_source_rate=self._rate(
-                        int(certs["revocation_source"].sum()), cert_count
-                    ),
-                    lifetime_compliant_rate=self._rate(
-                        int(certs["lifetime_compliant"].sum()), cert_count
-                    ),
-                    lifetime_fails_next_renewal_rate=self._rate(
-                        int(certs["lifetime_fails_next"].sum()), cert_count
-                    ),
+                    hostname_match_rate=rates["hostname_match_rate"],
+                    weak_key_rate=rates["weak_key_rate"],
+                    weak_signature_rate=rates["weak_signature_rate"],
+                    self_signed_rate=rates["self_signed_rate"],
+                    expired_rate=rates["expired_rate"],
+                    must_staple_rate=rates["must_staple_rate"],
+                    revocation_source_rate=rates["revocation_source_rate"],
+                    lifetime_compliant_rate=rates["lifetime_compliant_rate"],
+                    lifetime_fails_next_renewal_rate=rates[
+                        "lifetime_fails_next_renewal_rate"
+                    ],
                     cert_expiry_days_min=expiry_min,
                     cert_expiry_days_avg=expiry_avg,
                     certificates_observed=cert_count,
@@ -704,6 +818,7 @@ class SSLAnalyzer:
                         histogram.overflow_count if histogram is not None else 0
                     ),
                     percentiles_refused=refused,
+                    unmeasured_metrics=frozenset(unmeasured),
                     expiry_alert_counts=cast(
                         Dict[str, int],
                         group["expiry_alert"].value_counts().to_dict(),
@@ -737,10 +852,20 @@ class SSLAnalyzer:
         of expiry days across targets with wildly different certificates is
         not a number anyone would gate a build on.
         """
+        known = ssl_metric_names()
         report: Dict[str, List[ThresholdResult]] = {}
         for stats in self.get_target_statistics():
             namespace = build_ssl_metric_namespace(stats)
-            report[stats.target] = evaluate_thresholds(thresholds, namespace)
+            report[stats.target] = [
+                (
+                    dataclass_replace(
+                        r, error=_missing_metric_reason(r.threshold.metric, stats)
+                    )
+                    if r.actual is None and r.threshold.metric in known
+                    else r
+                )
+                for r in evaluate_thresholds(thresholds, namespace)
+            ]
         return report
 
     def get_overall_statistics(self) -> Dict[str, Any]:
@@ -759,6 +884,13 @@ class SSLAnalyzer:
         cert_days = measured["cert_expiry_days"].dropna()
         histogram = self._merged_histogram(self.results)
 
+        # --- 0.6.3: None when no target had anything to assess. "0 expired" reads
+        # as a clean result, and the screen already says N/A.
+        def _found(series: "pd.Series[Any]") -> Optional[int]:
+            return int(series.eq(True).sum()) if series.notna().any() else None
+
+        hostname_checked = measured[measured["hostname_checked"].astype(bool)]
+
         return {
             "total_checks": int(len(self.df)),
             "measured_checks": int(measured_mask.sum()),
@@ -766,14 +898,11 @@ class SSLAnalyzer:
             "compliant_checks": int(self.df[evaluated_mask]["compliant"].sum()),
             "targets": int(self.df["target"].nunique()),
             "hosts": int(self.df["host"].nunique()),
-            "deprecated_tls_targets": int(measured["tls_deprecated"].sum()),
-            "weak_key_targets": int(measured["weak_key"].sum()),
-            "expired_targets": int(measured["cert_expired"].sum()),
-            "hostname_mismatch_targets": int(
-                (
-                    measured["hostname_checked"].astype(bool)
-                    & ~measured["hostname_ok"].astype(bool)
-                ).sum()
+            "deprecated_tls_targets": _found(measured["tls_deprecated"]),
+            "weak_key_targets": _found(measured["weak_key"]),
+            "expired_targets": _found(measured["cert_expired"]),
+            "hostname_mismatch_targets": _found(
+                ~hostname_checked["hostname_ok"].astype(bool)
             ),
             "cert_expiry_days_min": (int(cert_days.min()) if len(cert_days) else None),
             "certificates_observed": int(len(cert_days)),

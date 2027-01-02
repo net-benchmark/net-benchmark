@@ -79,6 +79,7 @@ a finding here is CryptoLyzer's verdict, not net-benchmark's own.
 
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
@@ -474,10 +475,89 @@ async def _run(executor: ThreadPoolExecutor, func: Callable[..., _T], *args: Any
     return await loop.run_in_executor(executor, func, *args)
 
 
-def _make_client(host: str, port: int) -> Any:
-    from cryptolyzer.tls.client import L7ClientTls
+# --- 0.6.3: how the CryptoLyzer probes reach one target. Before, they looked the
+# host name up themselves, so with --resolve they tested another server than the
+# handshake did, and one that accepts connections and never answers kept them
+# busy for more than five minutes.
 
-    return L7ClientTls(host, port)
+# CryptoLyzer's own default. A longer --handshake-timeout does not raise it: some
+# servers drop a ClientHello they do not like, and every such probe waits.
+_MAX_SOCKET_TIMEOUT = 5.0
+
+# Consecutive unanswered handshakes before the target counts as gone. A server
+# that silently drops old versions leaves a few in a row unanswered.
+_MAX_UNANSWERED = 10
+
+
+class TargetSilentError(Exception):
+    """The target stopped answering. Not a CryptoLyzer NetworkError on purpose:
+    its analyzers catch those and go on to the next handshake."""
+
+
+@dataclass
+class ProbeLink:
+    """Where and how to connect, shared by all probes of one target.
+
+    `address` is an IP; the host name still goes into SNI. None looks the name
+    up. `unanswered` is written by the executor's threads, but never by two at
+    once: the probes of one target run one after the other. Do not share a link
+    between targets.
+    """
+
+    address: Optional[str] = None
+    timeout: float = _MAX_SOCKET_TIMEOUT
+    unanswered: int = 0
+
+    @property
+    def socket_timeout(self) -> float:
+        return min(self.timeout, _MAX_SOCKET_TIMEOUT)
+
+
+def _make_client(
+    host: str, port: int, link: Optional[ProbeLink] = None, *, https: bool = False
+) -> Any:
+    from cryptolyzer.common.exception import NetworkError
+    from cryptolyzer.common.transfer import L4ClientTCP, L4TransferSocketParams
+    from cryptolyzer.tls.client import L7ClientHTTPS, L7ClientTls
+
+    link = link if link is not None else ProbeLink()
+    params = L4TransferSocketParams(timeout=link.socket_timeout)
+    client = (L7ClientHTTPS if https else L7ClientTls)(
+        link.address or host, port, params
+    )
+    ip = str(client.ip)
+    # CryptoLyzer resolves `address` again for every connection, even when it is
+    # given an IP, and uses it as the SNI name. So the name is set after the
+    # address is known, and the connection is opened here.
+    client.address = host
+    do_handshake = client._do_handshake
+
+    def _init_connection() -> None:
+        client.l4_transfer = L4ClientTCP(ip, port, params, ip)
+        client.l4_transfer.init_connection()
+
+    def _do_handshake(*args: Any, **kwargs: Any) -> Any:
+        if link.unanswered >= _MAX_UNANSWERED:
+            raise TargetSilentError(
+                f"{host}:{port} left {link.unanswered} handshakes in a row unanswered"
+            )
+        started = time.monotonic()
+        try:
+            messages = do_handshake(*args, **kwargs)
+        except NetworkError:
+            # A server that closes the connection answers at once.
+            silent = time.monotonic() - started >= link.socket_timeout
+            link.unanswered = link.unanswered + 1 if silent else 0
+            raise
+        except Exception:
+            link.unanswered = 0
+            raise
+        link.unanswered = 0
+        return messages
+
+    client._init_connection = _init_connection
+    client._do_handshake = _do_handshake
+    return client
 
 
 def _check_reachable(host: str, port: int, timeout: float = 5.0) -> Optional[str]:
@@ -516,16 +596,18 @@ def _protocol_version(name: str = "tls1_2") -> Any:
 # ---------------------------------------------------------------------------
 
 
-def _probe_named_groups_sync(host: str, port: int) -> NamedGroupsResult:
+def _probe_named_groups_sync(
+    host: str, port: int, link: ProbeLink
+) -> NamedGroupsResult:
     from cryptolyzer.tls.curves import AnalyzerCurves
 
     result = NamedGroupsResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerCurves().analyze(client, _protocol_version())
         result.groups = [str(c).rsplit(".", 1)[-1] for c in analysis.curves]
         result.extension_supported = analysis.extension_supported
@@ -535,26 +617,37 @@ def _probe_named_groups_sync(host: str, port: int) -> NamedGroupsResult:
 
 
 async def probe_named_groups(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> NamedGroupsResult:
-    return await _run(executor, _probe_named_groups_sync, host, port)
+    return await _run(
+        executor, _probe_named_groups_sync, host, port, link or ProbeLink()
+    )
 
 
-def _probe_dh_params_sync(host: str, port: int) -> DHParamsResult:
+def _probe_dh_params_sync(host: str, port: int, link: ProbeLink) -> DHParamsResult:
     from cryptolyzer.tls.dhparams import AnalyzerDHParams
 
     result = DHParamsResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerDHParams().analyze(client, _protocol_version())
         result.rfc7919_groups = [str(g).rsplit(".", 1)[-1] for g in analysis.groups]
         result.key_reuse = analysis.key_reuse
         if analysis.dhparam is not None:
-            result.classic_dhe_key_size = int(analysis.dhparam.key_size)
+            # --- 0.6.3: from the prime itself. CryptoLyzer's `key_size` is an
+            # object that int() does not accept, and it is rounded up to whole
+            # bytes: 2047 bits reads as 2048.
+            result.classic_dhe_key_size = int(
+                analysis.dhparam.parameter_numbers.p
+            ).bit_length()
             result.classic_dhe_is_prime = bool(analysis.dhparam.prime)
             result.classic_dhe_is_safe_prime = bool(analysis.dhparam.safe_prime)
             if analysis.dhparam.well_known is not None:
@@ -567,21 +660,25 @@ def _probe_dh_params_sync(host: str, port: int) -> DHParamsResult:
 
 
 async def probe_dh_params(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> DHParamsResult:
-    return await _run(executor, _probe_dh_params_sync, host, port)
+    return await _run(executor, _probe_dh_params_sync, host, port, link or ProbeLink())
 
 
-def _probe_extensions_sync(host: str, port: int) -> ExtensionsResult:
+def _probe_extensions_sync(host: str, port: int, link: ProbeLink) -> ExtensionsResult:
     from cryptolyzer.tls.extensions import AnalyzerExtensions
 
     result = ExtensionsResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerExtensions().analyze(client, _protocol_version())
         result.renegotiation_supported = analysis.renegotiation_supported
         result.extended_master_secret_supported = (
@@ -604,9 +701,13 @@ def _probe_extensions_sync(host: str, port: int) -> ExtensionsResult:
 
 
 async def probe_extensions(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> ExtensionsResult:
-    return await _run(executor, _probe_extensions_sync, host, port)
+    return await _run(executor, _probe_extensions_sync, host, port, link or ProbeLink())
 
 
 # Same weak-hash names certificate.py's own audit_signature uses, so a
@@ -615,16 +716,18 @@ async def probe_extensions(
 _WEAK_SIGNATURE_HASH_TOKENS = ("SHA1", "MD5", "MD2", "MD4")
 
 
-def _probe_signature_algorithms_sync(host: str, port: int) -> SignatureAlgorithmsResult:
+def _probe_signature_algorithms_sync(
+    host: str, port: int, link: ProbeLink
+) -> SignatureAlgorithmsResult:
     from cryptolyzer.tls.sigalgos import AnalyzerSigAlgos
 
     result = SignatureAlgorithmsResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerSigAlgos().analyze(client, _protocol_version())
         names = [str(a).rsplit(".", 1)[-1] for a in analysis.sig_algos]
         result.algorithms = names
@@ -639,21 +742,29 @@ def _probe_signature_algorithms_sync(host: str, port: int) -> SignatureAlgorithm
 
 
 async def probe_signature_algorithms(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> SignatureAlgorithmsResult:
-    return await _run(executor, _probe_signature_algorithms_sync, host, port)
+    return await _run(
+        executor, _probe_signature_algorithms_sync, host, port, link or ProbeLink()
+    )
 
 
-def _probe_tls13_ciphers_sync(host: str, port: int) -> TLS13CipherResult:
+def _probe_tls13_ciphers_sync(
+    host: str, port: int, link: ProbeLink
+) -> TLS13CipherResult:
     from cryptolyzer.tls.ciphers import AnalyzerCipherSuites
 
     result = TLS13CipherResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerCipherSuites().analyze(client, _protocol_version("tls1_3"))
         result.suites = [
             (
@@ -669,21 +780,27 @@ def _probe_tls13_ciphers_sync(host: str, port: int) -> TLS13CipherResult:
 
 
 async def probe_tls13_ciphers(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> TLS13CipherResult:
-    return await _run(executor, _probe_tls13_ciphers_sync, host, port)
+    return await _run(
+        executor, _probe_tls13_ciphers_sync, host, port, link or ProbeLink()
+    )
 
 
-def _probe_versions_sync(host: str, port: int) -> VersionProbeResult:
+def _probe_versions_sync(host: str, port: int, link: ProbeLink) -> VersionProbeResult:
     from cryptolyzer.tls.versions import AnalyzerVersions
 
     result = VersionProbeResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerVersions().analyze(client, None)
         # TlsProtocolVersion.__str__() is already human-readable ("TLS
         # 1.2", "SSL 2.0") unlike the enum-style objects the other probes
@@ -698,12 +815,18 @@ def _probe_versions_sync(host: str, port: int) -> VersionProbeResult:
 
 
 async def probe_versions(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> VersionProbeResult:
-    return await _run(executor, _probe_versions_sync, host, port)
+    return await _run(executor, _probe_versions_sync, host, port, link or ProbeLink())
 
 
-def _cbc_negotiable_at(host: str, port: int, version_name: str) -> Optional[bool]:
+def _cbc_negotiable_at(
+    host: str, port: int, version_name: str, link: ProbeLink
+) -> Optional[bool]:
     """Precondition helper for POODLE/BEAST: is any CBC-mode cipher suite
     negotiable at exactly this protocol version? Returns None (not False)
     when the version itself isn't negotiable at all, since "no CBC cipher"
@@ -712,7 +835,7 @@ def _cbc_negotiable_at(host: str, port: int, version_name: str) -> Optional[bool
     from cryptolyzer.tls.ciphers import AnalyzerCipherSuites
 
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         pv = _protocol_version(version_name)
         analysis = AnalyzerCipherSuites().analyze(client, pv)
     except Exception:  # noqa: BLE001 — version not negotiable at all
@@ -728,16 +851,18 @@ def _cbc_negotiable_at(host: str, port: int, version_name: str) -> Optional[bool
     )
 
 
-def _probe_vulnerabilities_sync(host: str, port: int) -> VulnerabilitiesResult:
+def _probe_vulnerabilities_sync(
+    host: str, port: int, link: ProbeLink
+) -> VulnerabilitiesResult:
     from cryptolyzer.tls.vulnerabilities import AnalyzerVulnerabilities
 
     result = VulnerabilitiesResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = _make_client(host, port)
+        client = _make_client(host, port, link)
         analysis = AnalyzerVulnerabilities().analyze(client, _protocol_version())
         result.sweet32 = analysis.ciphers.sweet32.value
         result.anonymous_dh = analysis.ciphers.anonymous_dh.value
@@ -765,12 +890,12 @@ def _probe_vulnerabilities_sync(host: str, port: int) -> VulnerabilitiesResult:
         # against the large majority of targets that don't speak SSLv3 or
         # TLS 1.0 at all.
         if result.insecure_ssl_version:
-            cbc = _cbc_negotiable_at(host, port, "ssl3")
+            cbc = _cbc_negotiable_at(host, port, "ssl3", link)
             result.poodle = cbc if cbc is not None else None
         else:
             result.poodle = False
         if result.early_tls_version:
-            cbc = _cbc_negotiable_at(host, port, "tls1")
+            cbc = _cbc_negotiable_at(host, port, "tls1", link)
             result.beast = cbc if cbc is not None else None
         else:
             result.beast = False
@@ -780,9 +905,15 @@ def _probe_vulnerabilities_sync(host: str, port: int) -> VulnerabilitiesResult:
 
 
 async def probe_vulnerabilities(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
 ) -> VulnerabilitiesResult:
-    return await _run(executor, _probe_vulnerabilities_sync, host, port)
+    return await _run(
+        executor, _probe_vulnerabilities_sync, host, port, link or ProbeLink()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +926,8 @@ async def probe_deep_introspection(
     port: int,
     *,
     executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
+    skip_reason: Optional[str] = None,
 ) -> DeepIntrospectionResult:
     """Run all six handshake-internals probes (items 1, 2-3, 5-6, 7, 8, 9)
     against one target. Each is independent — one probe's failure never
@@ -811,15 +944,26 @@ async def probe_deep_introspection(
         return result
 
     result.cryptolyzer_version = _cryptolyzer_version()
-    result.named_groups = await probe_named_groups(host, port, executor=executor)
-    result.dh_params = await probe_dh_params(host, port, executor=executor)
-    result.extensions = await probe_extensions(host, port, executor=executor)
-    result.signature_algorithms = await probe_signature_algorithms(
-        host, port, executor=executor
+    # --- 0.6.3: set by the engine for a target that does not answer
+    if skip_reason is not None:
+        result.error = skip_reason
+        return result
+    link = link if link is not None else ProbeLink()
+    result.named_groups = await probe_named_groups(
+        host, port, executor=executor, link=link
     )
-    result.tls13_ciphers = await probe_tls13_ciphers(host, port, executor=executor)
-    result.versions = await probe_versions(host, port, executor=executor)
-    result.vulnerabilities = await probe_vulnerabilities(host, port, executor=executor)
+    result.dh_params = await probe_dh_params(host, port, executor=executor, link=link)
+    result.extensions = await probe_extensions(host, port, executor=executor, link=link)
+    result.signature_algorithms = await probe_signature_algorithms(
+        host, port, executor=executor, link=link
+    )
+    result.tls13_ciphers = await probe_tls13_ciphers(
+        host, port, executor=executor, link=link
+    )
+    result.versions = await probe_versions(host, port, executor=executor, link=link)
+    result.vulnerabilities = await probe_vulnerabilities(
+        host, port, executor=executor, link=link
+    )
     return result
 
 
@@ -885,17 +1029,18 @@ class ClientSimulationResult:
         }
 
 
-def _probe_client_simulation_sync(host: str, port: int) -> ClientSimulationResult:
-    from cryptolyzer.tls.client import L7ClientHTTPS
+def _probe_client_simulation_sync(
+    host: str, port: int, link: ProbeLink
+) -> ClientSimulationResult:
     from cryptolyzer.tls.simulations import AnalyzerSimulations
 
     result = ClientSimulationResult(attempted=True)
-    unreachable = _check_reachable(host, port)
+    unreachable = _check_reachable(link.address or host, port, link.socket_timeout)
     if unreachable is not None:
         result.error = unreachable
         return result
     try:
-        client = L7ClientHTTPS(host, port)
+        client = _make_client(host, port, link, https=True)
         analysis = AnalyzerSimulations().analyze(client, _protocol_version())
 
         for client_key, sim_value in (analysis.succeeded_clients or {}).items():
@@ -930,17 +1075,40 @@ def _probe_client_simulation_sync(host: str, port: int) -> ClientSimulationResul
 
 
 async def probe_client_simulation(
-    host: str, port: int, *, executor: ThreadPoolExecutor
+    host: str,
+    port: int,
+    *,
+    executor: ThreadPoolExecutor,
+    link: Optional[ProbeLink] = None,
+    skip_reason: Optional[str] = None,
 ) -> ClientSimulationResult:
     """Item 23: which real browser/library versions can actually complete
     a handshake with this target, per CryptoLyzer's own maintained
     per-client TLS capability data. Expensive — see the section docstring
     above; call only when explicitly requested, not as part of every scan.
+
+    --- 0.6.3: without the [crypto] extra this returns a result whose `error`
+    says so, as probe_deep_introspection does. The probe's own import would
+    raise, and the engine would report the healthy target as a TCP error.
     """
-    return await _run(executor, _probe_client_simulation_sync, host, port)
+    if deep_introspection_availability() is not DeepIntrospectionAvailability.AVAILABLE:
+        return ClientSimulationResult(
+            attempted=True,
+            error=(
+                "CryptoLyzer is not installed. Client simulation requires "
+                "the [crypto] extra: pip install 'net-benchmark[crypto]'"
+            ),
+        )
+    if skip_reason is not None:
+        return ClientSimulationResult(attempted=True, error=skip_reason)
+    return await _run(
+        executor, _probe_client_simulation_sync, host, port, link or ProbeLink()
+    )
 
 
 __all__ = [
+    "ProbeLink",
+    "TargetSilentError",
     "DeepIntrospectionAvailability",
     "NamedGroupsResult",
     "DHParamsResult",

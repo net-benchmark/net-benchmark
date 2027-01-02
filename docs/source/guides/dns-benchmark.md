@@ -314,7 +314,7 @@ net-benchmark dns benchmark --use-defaults
 
 # Test specific resolvers
 net-benchmark dns list-resolvers --category security
-net-benchmark dns benchmark --resolvers data/security_resolvers.json --use-defaults
+net-benchmark dns benchmark --resolvers data/security_resolvers.json --domains data/domains.txt
 
 # Generate a management report
 net-benchmark dns benchmark --use-defaults --formats excel,pdf \

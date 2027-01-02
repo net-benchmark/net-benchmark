@@ -27,6 +27,7 @@ from net_benchmark.exporters.base import (
     html_page,
 )
 from net_benchmark.http_bench.load_test import LoadTestSummary
+from net_benchmark.utils.helpers import format_latency, to_json
 
 try:
     from weasyprint import HTML
@@ -289,15 +290,13 @@ def _status_code_chart(summary: LoadTestSummary, output_path: str) -> str:
 class LoadTestExportBundle:
     @staticmethod
     def export_json(summaries: List[LoadTestSummary], output_path: str) -> None:
-        import json
-
         payload = {
             "targets": [s.to_dict() for s in summaries],
             "combined_error_breakdown": combined_error_breakdown(summaries),
             "generated_at": datetime.now().isoformat(),
         }
         with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, default=str)
+            f.write(to_json(payload, default=str))
 
 
 # ---------------------------------------------------------------------------
@@ -783,8 +782,9 @@ class LoadTestPDFExporter:
             f"<td>{s.stats.total_requests}</td><td>{s.stats.success_rate:.1f}%</td>"
             f"<td>{s.achieved_rps:.1f}</td>"
             f"<td>{s.target_rps if s.target_rps else 'N/A'}</td>"
-            f"<td>{s.stats.avg_latency:.1f}</td><td>{s.stats.p95_latency:.1f}</td>"
-            f"<td>{s.stats.p99_latency:.1f}</td>"
+            f"<td>{format_latency(s.stats.avg_latency, unit='', decimals=1)}</td>"
+            f"<td>{format_latency(s.stats.p95_latency, unit='', decimals=1)}</td>"
+            f"<td>{format_latency(s.stats.p99_latency, unit='', decimals=1)}</td>"
             f"<td>{s.connection_reuse.reuse_rate * 100:.1f}%</td></tr>"
             for s in summaries
         )

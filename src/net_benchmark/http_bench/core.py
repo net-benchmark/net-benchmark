@@ -52,7 +52,7 @@ try:
 except ImportError:
     _H2_AVAILABLE = False
 
-from net_benchmark.dns_benchmark.core import QueryStatus
+from net_benchmark.dns_benchmark.core import QueryStatus, _is_existing_file
 from net_benchmark.ssl_check.certificate import parse_cert_der_compat
 from net_benchmark.utils.messages import warning
 
@@ -821,51 +821,73 @@ class TargetManager:
 
     @classmethod
     def parse_targets_input(cls, input_value: Optional[str]) -> "TargetManager":
+        """Read targets from a URL, a comma-separated list or a text file.
+
+        A target without a scheme gets https://. Raises FileNotFoundError when
+        the input looks like a path and no such file exists, and ValueError when
+        it holds no target.
+        """
         if not input_value:
             raise ValueError("Target input cannot be empty")
 
         input_value = input_value.strip()
 
-        # Explicit URL with scheme → definitely not a file
-        if input_value.startswith(("http://", "https://")):
-            if "," in input_value:
-                return cls(cls._parse_inline(input_value))
-            return cls([input_value])
-
-        # Heuristic: if it contains a path separator or a common text‑file extension,
-        # treat it as a file path.  Otherwise it's probably an inline URL.
-        likely_file = (
-            "/" in input_value
-            or "\\" in input_value
-            or Path(input_value).suffix
-            in (".txt", ".csv", ".list", ".conf", ".yaml", ".yml")
-        )
+        # --- 0.6.3: a comma means an inline list, unless a file has that name.
+        # The slashes of a later entry made "a.com,https://b.com" a file path.
+        if "," in input_value:
+            likely_file = _is_existing_file(input_value)
+        else:
+            # Explicit URL with scheme → definitely not a file. Otherwise, a path
+            # separator or a common text‑file extension means a file path, and
+            # anything else is a single URL (could be a bare domain).
+            likely_file = not input_value.startswith(("http://", "https://")) and (
+                "/" in input_value
+                or "\\" in input_value
+                or Path(input_value).suffix
+                in (".txt", ".csv", ".list", ".conf", ".yaml", ".yml")
+            )
 
         if likely_file:
             path = Path(input_value)
             if not path.exists() or not path.is_file():
                 raise FileNotFoundError(f"Target file not found: {input_value}")
-            return cls(cls._load_from_file(str(path)))
+            targets = cls._load_from_file(str(path))
+        else:
+            targets = cls._parse_inline(input_value)
 
-        # Inline list or single URL (could be a bare domain)
-        if "," in input_value:
-            return cls(cls._parse_inline(input_value))
-        return cls([input_value])
+        # --- 0.6.3: an empty list was returned for "," and for a file holding
+        # only comments, and [""] for a blank string. A run over no targets
+        # crashes or passes every threshold, so no caller can use it.
+        if not targets:
+            raise ValueError(f"No targets found in {input_value!r}")
+        return cls(targets)
 
     @staticmethod
-    def _load_from_file(file_path: str) -> List[str]:
+    def _with_scheme(target: str) -> str:
+        """--- 0.6.3: httpx refuses a URL without a scheme, so every request to a
+        bare host failed."""
+        if re.match(r"[a-z][a-z0-9+.-]*://", target, re.IGNORECASE):
+            return target
+        return f"https://{target}"
+
+    @classmethod
+    def _load_from_file(cls, file_path: str) -> List[str]:
         with open(file_path, encoding="utf-8") as f:
-            return [
-                line.strip() for line in f if line.strip() and not line.startswith("#")
-            ]
+            # --- 0.6.3: stripped before the "#" test, so an indented comment is
+            # a comment and not a target.
+            entries = (line.strip() for line in f)
+            return [cls._with_scheme(e) for e in entries if e and not e.startswith("#")]
 
-    @staticmethod
-    def _parse_inline(targets_str: str) -> List[str]:
+    @classmethod
+    def _parse_inline(cls, targets_str: str) -> List[str]:
         seen: Set[str] = set()
         result = []
         for part in targets_str.split(","):
-            url = part.strip()
-            if url and url not in seen:
+            part = part.strip()
+            if not part:
+                continue
+            url = cls._with_scheme(part)
+            if url not in seen:
                 seen.add(url)
                 result.append(url)
         return result

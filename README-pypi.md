@@ -64,7 +64,7 @@ net-benchmark dns monitoring --use-defaults --interval 30
 | `--doh-url` | comma-separated urls, one per resolver | — |
 | `--dot` | dns-over-tls | `false` |
 | `--dnssec-validate` | fail if ad flag absent | `false` |
-| `--formats` | csv, excel, pdf, json | `csv,excel,pdf` |
+| `--formats` | csv, excel, pdf | `csv,excel,pdf` |
 
 full documentation: [DNS Benchmark guide](https://net-benchmark.readthedocs.io/en/latest/guides/dns-benchmark.html)
 
@@ -97,7 +97,7 @@ net-benchmark http monitoring --use-defaults --interval 30
 | `--iterations` | requests per target | `1` |
 | `--no-http2` | force http/1.1 | `false` |
 | `--no-verify-ssl` | skip tls verification | `false` |
-| `--formats` | csv, excel, pdf, json | `csv,excel,pdf` |
+| `--formats` | csv, excel, pdf (json: use `--json`) | `csv,excel,pdf` |
 
 full documentation: [HTTP Benchmark guide](https://net-benchmark.readthedocs.io/en/latest/guides/http-benchmark.html)
 
@@ -182,7 +182,17 @@ fingerprinting, and more. Full documentation: [SSL Check guide](https://net-benc
 | csv | `--formats csv` | raw results + summary |
 | excel | `--formats excel` | charts, dnssec sheet, colour coding |
 | pdf | `--formats pdf` | requires `pip install net-benchmark[pdf]` |
-| json | `--formats json` | full payload including protocol stats; per-worker summaries and latency histogram on merged runs |
+| json | `--json` | full payload including protocol stats; per-worker summaries and latency histogram on merged runs |
+
+---
+
+## verify a release
+
+from 0.6.3 on, every release has signed checksums, an sbom, a list of all dependency
+licences, and signed container images.
+
+- [verify a release](https://net-benchmark.readthedocs.io/en/latest/guides/verify-release.html): the checks for a security or procurement review
+- [build from source and mirror internally](https://net-benchmark.readthedocs.io/en/latest/guides/build-from-source.html): for networks that do not install from pypi or docker hub
 
 ---
 

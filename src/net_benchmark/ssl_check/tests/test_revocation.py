@@ -21,7 +21,22 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509 import ocsp
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from net_benchmark.ssl_check.certificate import RevocationEndpoints
+from net_benchmark.ssl_check.certificate import (
+    RevocationEndpoints,
+    parse_certificate,
+)
+from net_benchmark.ssl_check.chain import ChainAudit, ChainLink, ChainSource
+from net_benchmark.ssl_check.core import (
+    PolicyConfig,
+    SSLCheckEngine,
+    SSLResult,
+    evaluate_policy,
+)
+from net_benchmark.ssl_check.handshake import (
+    HandshakeResult,
+    HandshakeStatus,
+    StartTLSProtocol,
+)
 from net_benchmark.ssl_check.revocation import (
     CRLStatus,
     OCSPStatus,
@@ -592,6 +607,53 @@ class TestCRLCache:
         assert audit1.crl_status is CRLStatus.GOOD
         assert audit2.crl_status is CRLStatus.GOOD
 
+    # --- 0.6.3: the bad copy was cached and used until it expired, so a revoked
+    # certificate passed long after the CA had fixed its CRL.
+    @pytest.mark.parametrize("problem", ["wrong_signature", "stale"])
+    @pytest.mark.parametrize("already_cached", [False, True])
+    async def test_unusable_crl_is_fetched_again(
+        self,
+        fixture: RevocationFixture,
+        tmp_path,
+        problem: str,
+        already_cached: bool,
+    ) -> None:
+        from net_benchmark.ssl_check.revocation import CRLCache
+
+        serials = [fixture.leaf_cert.serial_number]
+        if problem == "stale":
+            bad = fixture.crl(
+                last_update=NOW - datetime.timedelta(days=9),
+                next_update=NOW - datetime.timedelta(days=1),
+            )
+        else:
+            bad = fixture.crl(signer_key=ec.generate_private_key(ec.SECP256R1()))
+        served = [bad, fixture.crl(revoked_serials=serials)]
+        cache = CRLCache(directory=tmp_path / "crl-cache")
+        if already_cached:  # written by an earlier version
+            cache.put(CRL_URL, served.pop(0))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=served.pop(0))
+
+        audits = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for _ in range(2):
+                audits.append(
+                    await check_revocation(
+                        fixture.leaf_der,
+                        fixture.endpoints(ocsp_urls=[]),
+                        client=client,
+                        issuer=fixture.issuer_cert,
+                        now=NOW,
+                        crl_cache=cache,
+                    )
+                )
+        assert audits[0].revoked is (True if already_cached else None)
+        assert audits[1].revoked is True
+        assert audits[1].crl_from_cache is already_cached
+        assert served == []
+
     async def test_use_crl_cache_false_disables_caching(
         self, fixture: RevocationFixture, tmp_path, monkeypatch
     ) -> None:
@@ -645,3 +707,100 @@ class TestCRLCache:
                 use_crl_cache=False,
             )
         assert order == ["crl", "ocsp"]
+
+
+# ---------------------------------------------------------------------------
+# --- 0.6.3: freshness is judged by the real clock, not by --as-of
+# ---------------------------------------------------------------------------
+
+
+class TestFreshnessClock:
+    @pytest.mark.parametrize(
+        "offset, fresh",
+        [
+            (datetime.timedelta(seconds=-1), True),
+            (datetime.timedelta(0), True),
+            (datetime.timedelta(seconds=1), False),
+        ],
+    )
+    async def test_next_update_boundary(
+        self, fixture: RevocationFixture, offset: datetime.timedelta, fresh: bool
+    ) -> None:
+        next_update = NOW.replace(microsecond=0) + datetime.timedelta(days=1)
+        responses = {
+            OCSP_URL: fixture.ocsp_response(
+                status=ocsp.OCSPCertStatus.REVOKED, next_update=next_update
+            ),
+            CRL_URL: fixture.crl(
+                revoked_serials=[fixture.leaf_cert.serial_number],
+                next_update=next_update,
+            ),
+        }
+        async with _mock_client(responses) as client:
+            audit = await check_revocation(
+                fixture.leaf_der,
+                fixture.endpoints(),
+                client=client,
+                issuer=fixture.issuer_cert,
+                now=next_update + offset,
+            )
+        assert audit.crl_status is (CRLStatus.REVOKED if fresh else CRLStatus.STALE)
+        assert audit.ocsp_status is (OCSPStatus.REVOKED if fresh else OCSPStatus.STALE)
+
+    @pytest.mark.parametrize("channel", ["ocsp", "crl"])
+    @pytest.mark.parametrize("days", [-60, 0, 60])
+    async def test_revoked_today_fails_for_any_as_of(
+        self, fixture: RevocationFixture, channel: str, days: int
+    ) -> None:
+        """A CI job with a future --as-of passed a revoked certificate: the
+        CRL and the OCSP answer were "stale" on that date."""
+        responses = {
+            OCSP_URL: fixture.ocsp_response(status=ocsp.OCSPCertStatus.REVOKED),
+            CRL_URL: fixture.crl(revoked_serials=[fixture.leaf_cert.serial_number]),
+        }
+        engine = SSLCheckEngine(
+            check_revocation=True, as_of=NOW + datetime.timedelta(days=days)
+        )
+        certificate = parse_certificate(fixture.leaf_der, now=engine.as_of)
+        certificate.revocation = (
+            fixture.endpoints(crl_urls=[])
+            if channel == "ocsp"
+            else fixture.endpoints(ocsp_urls=[])
+        )
+        result = SSLResult(
+            host="example.com",
+            port=443,
+            starttls=StartTLSProtocol.NONE,
+            status=HandshakeStatus.OK,
+            start_time=0.0,
+            end_time=0.0,
+            measured=True,
+            certificate=certificate,
+            chain_audit=ChainAudit(
+                links=[
+                    ChainLink(
+                        certificate=parse_certificate(
+                            fixture.issuer_cert.public_bytes(Encoding.DER)
+                        ),
+                        source=ChainSource.PEER,
+                        raw=fixture.issuer_cert,
+                    )
+                ]
+            ),
+        )
+        async with _mock_client(responses) as client:
+            engine._http_client = client
+            result.revocation_audit = await engine._check_revocation(
+                result,
+                HandshakeResult(
+                    host="example.com",
+                    port=443,
+                    starttls=StartTLSProtocol.NONE,
+                    status=HandshakeStatus.OK,
+                    start_time=0.0,
+                    leaf_der=fixture.leaf_der,
+                ),
+            )
+        assert result.revocation_audit.revoked is True
+        evaluate_policy(result, PolicyConfig())
+        assert any("certificate revoked" in f for f in result.policy_failures)

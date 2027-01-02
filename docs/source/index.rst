@@ -98,6 +98,13 @@ and via Homebrew (``brew tap net-benchmark/net-benchmark``) — see :doc:`guides
    guides/automation-ci
 
 .. toctree::
+   :maxdepth: 1
+   :caption: Verify & Build
+
+   guides/verify-release
+   guides/build-from-source
+
+.. toctree::
    :maxdepth: 2
    :caption: Reference
 

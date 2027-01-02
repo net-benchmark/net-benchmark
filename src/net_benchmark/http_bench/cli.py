@@ -53,7 +53,12 @@ from net_benchmark.http_bench.load_test_exporters import (
     LoadTestPDFExporter,
     export_latency_histograms,
 )
-from net_benchmark.utils.helpers import create_progress_bar
+from net_benchmark.utils.helpers import (
+    create_progress_bar,
+    format_latency,
+    reject_with_defaults,
+    to_json,
+)
 from net_benchmark.utils.messages import (
     error,
     info,
@@ -149,6 +154,11 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
             except ValueError:
                 raise click.UsageError(f"invalid status code {part!r}")
     return out or None
+
+
+# --- 0.6.3: the options that limit parallel requests and connections are
+# click.IntRange(min=1), a usage error (exit 2) below 1. No request can start with
+# a limit of 0: the command never ended, or a load test reported an empty run.
 
 
 # ── benchmark ─────────────────────────────────────────────────────────────────
@@ -260,6 +270,7 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
 )
 @click.option(
     "--max-concurrent",
+    type=click.IntRange(min=1),
     default=50,
     show_default=True,
     help="Maximum concurrent requests.",
@@ -302,7 +313,7 @@ def _parse_expected_statuses(raw: Optional[str]) -> Optional[Set[int]]:
 # -------
 @click.option(
     "--max-connections",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Connection-pool size (default: --max-concurrent). Requests beyond "
     "this queue inside the pool and are reported as blocked_ms.",
@@ -379,18 +390,29 @@ def benchmark(
     """Run HTTP benchmark test."""
 
     # ── input validation ──────────────────────────────────────────────────────
+    # --- 0.6.3: every validation failure in this command is a usage error
+    # (exit 2), as in `load-test` and `ssl check`, and is raised before the
+    # output folder is created or a request is sent.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     output_formats = [f.strip().lower() for f in formats.split(",")]
     for fmt in output_formats:
         if fmt not in ("csv", "excel", "pdf"):
-            click.echo(error(f"Invalid format '{fmt}'. Must be csv, excel, or pdf."))
-            return
+            hint = " Use --json for JSON." if fmt == "json" else ""
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be csv, excel, or pdf.{hint}"
+            )
 
-    output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
+    # --- 0.6.3: a run without requests has nothing to report and crashed.
+    if iterations < 1:
+        raise click.UsageError("--iterations must be >= 1.")
+
+    # --- 0.6.3: parsed before the run, as in `load-test`. A mistyped metric name
+    # used to be reported only after every request had been sent.
+    parsed_thresholds = _parse_thresholds(thresholds)
+    expected_statuses = _parse_expected_statuses(expected_status)
 
     # ── parse targets ─────────────────────────────────────────────────────────
     try:
@@ -402,12 +424,8 @@ def benchmark(
             target_list = TargetManager.parse_targets_input(targets).targets
             if not quiet:
                 click.echo(success(f"Loaded {len(target_list)} targets"))
-    except FileNotFoundError as e:
-        click.echo(error(str(e)))
-        return
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
+        raise click.UsageError(f"Could not load targets: {e}")
 
     # ── parse extra headers ───────────────────────────────────────────────────
     extra_headers: Dict[str, str] = {}
@@ -427,53 +445,61 @@ def benchmark(
 
     # ── parse authentication ────────────────────────────────────────────────
     auth_obj = None
-    if auth:
+    # --- 0.6.3: "is not None", so an empty value (an unset CI variable) is
+    # refused instead of sending the requests without credentials.
+    if auth is not None:
         parts = auth.split(":", 1)
         if parts[0].lower() == "basic":
             if len(parts) != 2 or ":" not in parts[1]:
-                click.echo(error("Invalid basic auth format. Use 'basic:user:pass'."))
-                return
+                raise click.UsageError(
+                    "Invalid basic auth format. Use 'basic:user:pass'."
+                )
             user, pwd = parts[1].split(":", 1)
             from httpx import BasicAuth
 
             auth_obj = BasicAuth(user, pwd)
         elif parts[0].lower() == "bearer":
-            if len(parts) != 2:
-                click.echo(error("Invalid bearer auth format. Use 'bearer:token'."))
-                return
+            if len(parts) != 2 or not parts[1].strip():
+                raise click.UsageError(
+                    "Invalid bearer auth format. Use 'bearer:token'."
+                )
             token = parts[1]
             # Use a custom header injection? Actually httpx doesn't have BearerAuth, we can just set the header.
             # Better: we'll pass a bearer auth object or set the header ourselves.
             # We'll set extra_headers["Authorization"] = f"Bearer {token}"
             extra_headers["Authorization"] = f"Bearer {token}"
         else:
-            click.echo(
-                error(f"Unknown auth type '{parts[0]}'. Use 'basic' or 'bearer'.")
+            raise click.UsageError(
+                f"Unknown auth type '{parts[0]}'. Use 'basic' or 'bearer'."
             )
-            return
     # For Basic auth, we pass auth_obj to the engine; for Bearer we already set the header.
 
     # ── parse cookies ───────────────────────────────────────────────────────
     cookies: Dict[str, str] = {}
     if cookie:
         for c in cookie:
-            if "=" not in c:
-                click.echo(error(f"Invalid cookie '{c}'. Use name=value."))
-                return
-            name, val = c.split("=", 1)
+            name, sep, val = c.partition("=")
+            if not sep or not name.strip():
+                raise click.UsageError(f"Invalid cookie '{c}'. Use name=value.")
             cookies[name.strip()] = val.strip()
 
     # ── parse assertions ────────────────────────────────────────────────────
     assertions: Dict[str, Any] = {}
     if assertions_raw:
         for a in assertions_raw:
-            if "=" not in a:
-                click.echo(error(f"Invalid assertion '{a}'. Use type=value."))
-                return
-            typ, val = a.split("=", 1)
+            typ, _, val = a.partition("=")
+            # --- 0.6.3: an empty value is refused too: it would make body_contains
+            # and content_type pass on every response.
+            if not val:
+                raise click.UsageError(f"Invalid assertion '{a}'. Use type=value.")
             typ = typ.strip().lower()
-            if typ == "status":
-                assertions["status_code"] = int(val)
+            # --- 0.6.3: a value that is not a number was an uncaught ValueError.
+            if typ in ("status", "response_size_min", "response_size_max"):
+                try:
+                    number = int(val)
+                except ValueError:
+                    raise click.UsageError(f"{typ} must be a whole number.")
+                assertions["status_code" if typ == "status" else typ] = number
             elif typ == "body_contains":
                 assertions["body_contains"] = val
             elif typ == "header_exists":
@@ -482,13 +508,13 @@ def benchmark(
                 try:
                     assertions["max_latency"] = float(val)
                 except ValueError:
-                    click.echo(error("max_latency must be a number (ms)."))
-                    return
+                    raise click.UsageError("max_latency must be a number (ms).")
             elif typ == "header_value":
                 # format: header_value:X-Cache=HIT
                 if "=" not in val:
-                    click.echo(error("header_value assertion requires header=value."))
-                    return
+                    raise click.UsageError(
+                        "header_value assertion requires header=value."
+                    )
                 hdr, hval = val.split("=", 1)
                 assertions["header_value"] = {
                     "header": hdr.strip(),
@@ -496,31 +522,24 @@ def benchmark(
                 }
             elif typ == "content_type":
                 assertions["content_type"] = val.strip()
-            elif typ == "response_size_min":
-                assertions["response_size_min"] = int(val)
-            elif typ == "response_size_max":
-                assertions["response_size_max"] = int(val)
-
             else:
-                click.echo(error(f"Unknown assertion type '{typ}'."))
-                return
+                raise click.UsageError(f"Unknown assertion type '{typ}'.")
 
     # ── set user-agent if provided ──────────────────────────────────────────
     if user_agent:
         extra_headers["User-Agent"] = user_agent
 
-    if body and body_file:
-        click.echo(error("Provide either --body or --body-file, not both."))
-        return
+    # --- 0.6.3: "is not None", so an empty value counts as given.
+    if body is not None and body_file is not None:
+        raise click.UsageError("Provide either --body or --body-file, not both.")
 
     body_bytes: Optional[bytes] = None
 
-    if body_file:
+    if body_file is not None:
         try:
             body_bytes = Path(body_file).read_bytes()
         except Exception as e:
-            click.echo(error(f"Cannot read body file: {e}"))
-            return
+            raise click.UsageError(f"Cannot read body file: {e}")
     elif body is not None:  # empty string is allowed
         body_bytes = body.encode("utf-8")
 
@@ -534,6 +553,9 @@ def benchmark(
             )
         ):
             extra_headers["Content-Type"] = "application/json"
+
+    output_path = Path(output)
+    output_path.mkdir(parents=True, exist_ok=True)
 
     total_requests = len(target_list) * iterations
 
@@ -584,7 +606,7 @@ def benchmark(
             # HTTPResult.status agrees with the summary. Previously the raw
             # CSV called an expected 404 a failure while the summary CSV
             # called it expected.
-            expected_statuses=_parse_expected_statuses(expected_status),
+            expected_statuses=expected_statuses,
         )
 
         progress_bar = None
@@ -621,9 +643,7 @@ def benchmark(
             click.echo(success(f"Benchmark completed in {duration:.2f}s"))
 
         # ── analysis ──────────────────────────────────────────────────────────
-        analyzer = HTTPAnalyzer(
-            results, expected_statuses=_parse_expected_statuses(expected_status)
-        )
+        analyzer = HTTPAnalyzer(results, expected_statuses=expected_statuses)
         overall = analyzer.get_overall_statistics()
 
         if not quiet:
@@ -727,7 +747,6 @@ def benchmark(
         # exception was already propagating, so a genuine failure during
         # export would have been silently swallowed and reported as a
         # threshold failure instead.
-        parsed_thresholds = _parse_thresholds(thresholds)
         if parsed_thresholds:
             report = analyzer.get_thresholds_report(
                 parsed_thresholds, duration_s=duration
@@ -787,9 +806,10 @@ def top(
 
     Mirrors: dns top --limit N
     """
+    # --- 0.6.3: usage errors exit 2, as in `benchmark`.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     try:
         target_list = (
@@ -798,8 +818,7 @@ def top(
             else TargetManager.parse_targets_input(targets).targets
         )
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
+        raise click.UsageError(f"Could not load targets: {e}")
 
     if not quiet:
         click.echo(info(f"Running quick benchmark across {len(target_list)} targets…"))
@@ -920,9 +939,10 @@ def monitoring(
     Runs a benchmark every --interval seconds and prints a live summary.
     Press Ctrl-C to stop.
     """
+    # --- 0.6.3: usage errors exit 2, as in `benchmark`.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     try:
         target_list = (
@@ -931,8 +951,7 @@ def monitoring(
             else TargetManager.parse_targets_input(targets).targets
         )
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
+        raise click.UsageError(f"Could not load targets: {e}")
 
     expected_statuses = _parse_expected_statuses(expected_status)
     output_path = Path(output)
@@ -1101,6 +1120,7 @@ def monitoring(
 )
 @click.option(
     "--max-concurrent",
+    type=click.IntRange(min=1),
     default=20,
     show_default=True,
     help="Maximum concurrent requests.",
@@ -1148,17 +1168,23 @@ def compare(
         net-benchmark http compare https://example.com https://httpbin.org/get
         net-benchmark http compare api.example.com api2.example.com --iterations 5
     """
-    # Normalize URLs – add scheme if missing
+    # --- 0.6.3: usage errors exit 2, as in `benchmark`.
+    # Normalize URLs – add scheme if missing. A blank argument is not a target.
     target_list = []
     for u in urls:
         u = u.strip()
+        if not u:
+            continue
         if not u.startswith(("http://", "https://")):
             u = "https://" + u
         target_list.append(u)
 
     if len(target_list) < 2:
-        click.echo(error("Need at least 2 targets to compare."))
-        return
+        raise click.UsageError("Need at least 2 targets to compare.")
+
+    # --- 0.6.3: see `benchmark`.
+    if iterations < 1:
+        raise click.UsageError("--iterations must be >= 1.")
 
     # Parse extra headers
     extra_headers: Dict[str, str] = {}
@@ -1169,17 +1195,16 @@ def compare(
                 extra_headers[k.strip()] = v.strip()
 
     # Body / body-file conflict
-    if body and body_file:
-        click.echo(error("Provide either --body or --body-file, not both."))
-        return
+    # --- 0.6.3: "is not None", so an empty value counts as given.
+    if body is not None and body_file is not None:
+        raise click.UsageError("Provide either --body or --body-file, not both.")
 
     body_bytes: Optional[bytes] = None
-    if body_file:
+    if body_file is not None:
         try:
             body_bytes = Path(body_file).read_bytes()
         except Exception as e:
-            click.echo(error(f"Cannot read body file: {e}"))
-            return
+            raise click.UsageError(f"Cannot read body file: {e}")
     elif body is not None:
         body_bytes = body.encode("utf-8")
 
@@ -1191,33 +1216,37 @@ def compare(
 
     # Auth
     auth_obj = None
-    if auth:
+    # --- 0.6.3: "is not None", so an empty value (an unset CI variable) is
+    # refused instead of sending the requests without credentials.
+    if auth is not None:
         parts = auth.split(":", 1)
         if parts[0].lower() == "basic":
             if len(parts) != 2 or ":" not in parts[1]:
-                click.echo(error("Invalid basic auth format. Use 'basic:user:pass'."))
-                return
+                raise click.UsageError(
+                    "Invalid basic auth format. Use 'basic:user:pass'."
+                )
             user, pwd = parts[1].split(":", 1)
             from httpx import BasicAuth
 
             auth_obj = BasicAuth(user, pwd)
         elif parts[0].lower() == "bearer":
-            if len(parts) != 2:
-                click.echo(error("Invalid bearer auth format. Use 'bearer:token'."))
-                return
+            if len(parts) != 2 or not parts[1].strip():
+                raise click.UsageError(
+                    "Invalid bearer auth format. Use 'bearer:token'."
+                )
             extra_headers["Authorization"] = f"Bearer {parts[1]}"
         else:
-            click.echo(error(f"Unknown auth type '{parts[0]}'."))
-            return
+            raise click.UsageError(
+                f"Unknown auth type '{parts[0]}'. Use 'basic' or 'bearer'."
+            )
 
     # Cookies
     cookies: Dict[str, str] = {}
     if cookie:
         for c in cookie:
-            if "=" not in c:
-                click.echo(error(f"Invalid cookie '{c}'."))
-                return
-            name, val = c.split("=", 1)
+            name, sep, val = c.partition("=")
+            if not sep or not name.strip():
+                raise click.UsageError(f"Invalid cookie '{c}'. Use name=value.")
             cookies[name.strip()] = val.strip()
 
     # User-Agent
@@ -1362,7 +1391,7 @@ def compare(
                     ],
                 }
                 with open(output_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
+                    f.write(to_json(data))
             elif ext == ".csv":
                 HTTPCSVExporter.export_summary_statistics(analyzer, str(output_path))
             else:  # .txt
@@ -1435,18 +1464,21 @@ def compare(
 )
 @click.option(
     "--max-concurrency",
+    type=click.IntRange(min=1),
     default=200,
     show_default=True,
     help="Max in-flight concurrent requests (throughput mode).",
 )
 @click.option(
     "--start-concurrency",
+    type=click.IntRange(min=1),
     default=10,
     show_default=True,
     help="Starting concurrency (ramp-up mode).",
 )
 @click.option(
     "--ramp-concurrency",
+    type=click.IntRange(min=1),
     default=200,
     show_default=True,
     help="Peak concurrency to ramp up to (ramp-up mode).",
@@ -1527,7 +1559,7 @@ def compare(
 # --- 0.5.2 ------------------------
 @click.option(
     "--max-connections",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Connection-pool size (default: --max-concurrent). Requests beyond "
     "this queue inside the pool and are reported as blocked_ms.",
@@ -1721,9 +1753,13 @@ def load_test(
         net-benchmark http load-test --use-defaults --mode ramp-up \\
             --start-concurrency 5 --ramp-concurrency 100 --ramp-duration 20 --hold-duration 10
     """
+    # --- 0.6.3: every validation failure in this command is a usage error
+    # (exit 2), like a malformed --threshold and like `ssl check`. Printing the
+    # message and returning exited 0, so a CI job that had measured nothing was
+    # reported as a pass.
+    reject_with_defaults(use_defaults, targets=targets)
     if not use_defaults and not targets:
-        click.echo(error("Provide --targets or use --use-defaults."))
-        return
+        raise click.UsageError("Provide --targets or use --use-defaults.")
 
     try:
         target_list = (
@@ -1732,15 +1768,7 @@ def load_test(
             else TargetManager.parse_targets_input(targets).targets
         )
     except Exception as e:
-        click.echo(error(f"Error loading targets: {e}"))
-        return
-
-    # --- 0.5.1: normalize each target the same way `compare` does, so bare
-    # hostnames work without forcing the person to type https://.
-    target_list = [
-        t if t.startswith(("http://", "https://")) else "https://" + t
-        for t in (t.strip() for t in target_list)
-    ]
+        raise click.UsageError(f"Could not load targets: {e}")
 
     # 0.5.2 — parse these BEFORE running anything. A malformed --threshold or
     # --expected-status should fail immediately, not after a 60-second run.
@@ -1750,16 +1778,19 @@ def load_test(
     mode_normalized = mode.lower().replace("-", "_")  # "ramp-up" -> "ramp_up"
 
     if mode_normalized == "sustained" and not rps:
-        click.echo(error("--mode sustained requires --rps."))
-        return
+        raise click.UsageError("--mode sustained requires --rps.")
+    # --- 0.6.3: the engine refuses it too, but as a crash with exit 1.
+    if mode_normalized == "ramp_up" and ramp_concurrency < start_concurrency:
+        raise click.UsageError(
+            f"--ramp-concurrency ({ramp_concurrency}) must be >= "
+            f"--start-concurrency ({start_concurrency})."
+        )
     # --- 0.5.2: validated before anything runs, like the thresholds above.
     if workers < 1:
-        click.echo(error("--workers must be >= 1."))
-        return
+        raise click.UsageError("--workers must be >= 1.")
 
     if start_at is not None and start_delay is not None:
-        click.echo(error("Use --start-at or --start-delay, not both."))
-        return
+        raise click.UsageError("Use --start-at or --start-delay, not both.")
     if start_delay is not None:
         start_at = time.time() + start_delay
     if start_at is not None and not quiet:
@@ -1772,19 +1803,30 @@ def load_test(
         # a spawned child. Said out loud rather than silently printing nothing.
         click.echo(warning("--live has no effect with --workers > 1; ignoring it."))
 
-    output_formats = [f.strip().lower() for f in formats.split(",")]
+    # --- 0.6.3: empty entries are skipped, as in merge-load-test, so
+    # --formats '' means "no exports". "".split(",") is [""], which the check
+    # below refused as an unknown format.
+    output_formats = [f.strip().lower() for f in formats.split(",") if f.strip()]
     allowed = {"csv", "excel", "pdf", "json"}
     for fmt in output_formats:
         if fmt not in allowed:
-            click.echo(
-                error(f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json.")
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json."
             )
-            return
     if "json" in output_formats:
         json_output = True
+    # --- 0.6.3: --json is an export of its own, so --formats '' --json still
+    # writes the JSON file.
+    exports_enabled = bool(output_formats) or json_output
 
     output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
+    if exports_enabled:
+        output_path.mkdir(parents=True, exist_ok=True)
+    elif emit_summary and emit_summary != "-":
+        # --- 0.6.3: --output is not created when nothing is exported to it. A
+        # summary path inside a missing folder would otherwise fail only after
+        # the whole run, losing the one file the node exists to produce.
+        Path(emit_summary).parent.mkdir(parents=True, exist_ok=True)
 
     extra_headers: Dict[str, str] = {}
     if headers:
@@ -1904,8 +1946,8 @@ def load_test(
                             f"  [{_label}] t={iv.window_index:>3}s "
                             f"req={st.total_requests:>5} "
                             f"ok={st.success_rate:5.1f}% "
-                            f"avg={st.avg_latency:7.1f}ms "
-                            f"p95={st.p95_latency:7.1f}ms "
+                            f"avg={format_latency(st.avg_latency, width=9, unit='ms', decimals=1)} "
+                            f"p95={format_latency(st.p95_latency, width=9, unit='ms', decimals=1)} "
                             f"wait={st.avg_waiting_ms:7.1f}ms "
                             f"blocked={st.avg_blocked_ms:6.1f}ms"
                         )
@@ -1958,9 +2000,9 @@ def load_test(
                 if summary.target_rps:
                     summary_lines.append(f"Target RPS:       {summary.target_rps:.1f}")
                 summary_lines += [
-                    f"Median latency:   {summary.stats.median_latency:.1f} ms",
-                    f"P95 latency:      {summary.stats.p95_latency:.1f} ms",
-                    f"P99 latency:      {summary.stats.p99_latency:.1f} ms",
+                    f"Median latency:   {format_latency(summary.stats.median_latency, decimals=1)}",
+                    f"P95 latency:      {format_latency(summary.stats.p95_latency, decimals=1)}",
+                    f"P99 latency:      {format_latency(summary.stats.p99_latency, decimals=1)}",
                 ]
                 # --- 0.5.2: phase split. p95_latency above includes connection
                 # setup on whichever requests happened to open a connection,
@@ -2106,12 +2148,17 @@ def load_test(
         # node used purely as a generator still produces the one artifact that
         # matters even if its own exports are turned off.
         if emit_summary:
-            payload = [s.to_dict() for s in summaries]
+            # --- 0.6.3: to_json, because an interval with a single request has
+            # no standard deviation and json.dumps would write that as NaN. One
+            # line, so the summary can be picked out of a container's log.
+            summary_json = to_json(
+                [s.to_dict() for s in summaries], default=str, indent=None
+            )
             if emit_summary == "-":
-                click.echo(json.dumps(payload, default=str))
+                click.echo(summary_json)
             else:
                 with open(emit_summary, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, default=str)
+                    fh.write(summary_json)
                 if not quiet:
                     click.echo(success(f"Worker summary written to: {emit_summary}"))
 
@@ -2119,7 +2166,10 @@ def load_test(
         base_name = f"net_benchmark.load_test_{mode_normalized}_{timestamp}"
 
         if not quiet:
-            click.echo(warning("Exporting results…"))
+            if exports_enabled:
+                click.echo(warning("Exporting results…"))
+            else:
+                click.echo(info("No exports requested (--formats is empty)."))
 
         if "csv" in output_formats:
             LoadTestCSVExporter.export_raw_results(
@@ -2174,7 +2224,7 @@ def load_test(
             if not quiet:
                 click.echo(success("JSON export completed!"))
 
-        if not quiet:
+        if exports_enabled and not quiet:
             click.echo(success("All exports completed!"))
             click.echo(info(f"Results saved to: {output_path}"))
 
@@ -2186,12 +2236,15 @@ def load_test(
                 for summary in summaries
             }
             # --- 0.5.2: see the benchmark path.
-            try:
-                HTTPExportBundle.export_threshold_results(
-                    report, str(output_path), base_name
-                )
-            except OSError as exc:
-                click.echo(warning(f"Could not write thresholds CSV: {exc}"))
+            # --- 0.6.3: the thresholds CSV is an export too. The verdict and
+            # the exit code below do not depend on it.
+            if exports_enabled:
+                try:
+                    HTTPExportBundle.export_threshold_results(
+                        report, str(output_path), base_name
+                    )
+                except OSError as exc:
+                    click.echo(warning(f"Could not write thresholds CSV: {exc}"))
             all_ok = True
             for target_url, target_results in report.items():
                 if not _report_thresholds(target_url, target_results, quiet):
@@ -2265,8 +2318,10 @@ def merge_load_test(
     output_formats = [f.strip().lower() for f in formats.split(",") if f.strip()]
     for fmt in output_formats:
         if fmt not in {"csv", "excel", "pdf", "json"}:
-            click.echo(error(f"Invalid format '{fmt}'."))
-            return
+            # --- 0.6.3: a usage error (exit 2), as in `load-test`.
+            raise click.UsageError(
+                f"Invalid format '{fmt}'. Must be csv, excel, pdf, or json."
+            )
 
     if "json" in output_formats:
         json_output = True

@@ -108,7 +108,7 @@ assessed.
 | `--allow-weak-key` / `--allow-weak-signature` | Do **not** flag an under-strength key or a broken signature hash (both flagged by default) |
 | `--allow-deprecated-tls` | Do **not** flag TLS 1.0/1.1/SSLv3 (flagged by default) |
 | `--require-revocation-source` | Flag a certificate with no OCSP or CRL URL. A certificate within the CA/B short-lived exemption is never flagged by this |
-| `--require-valid-chain` | Flag a certificate whose chain didn't validate. Only meaningful with `--verify-chain`; ignored otherwise |
+| `--require-valid-chain` | Flag a certificate whose chain didn't validate. Requires `--verify-chain`; exits 2 without it |
 | `--allow-revoked` | Do **not** flag a certificate OCSP/CRL reports as revoked (flagged by default; needs `--check-revocation`) |
 
 ```bash
@@ -233,12 +233,15 @@ checking what a renewal deadline will look like, or what expires by the end
 of the quarter:
 
 ```bash
-net-benchmark ssl check --targets api.example.com --as-of 2026-09-01
+net-benchmark ssl check --targets api.example.com --as-of 2027-03-15
 ```
 
-Accepts an ISO 8601 date (`2026-09-01`) or datetime
-(`2026-09-01T00:00:00Z`). The date is fixed once for the whole run, so every
+Accepts an ISO 8601 date (`2027-03-15`) or datetime
+(`2027-03-15T00:00:00Z`). The date is fixed once for the whole run, so every
 target in a multi-target scan is judged against the same instant.
+
+Revocation is the exception: `--check-revocation` always reports the status as
+of now.
 
 ## Thresholds and CI gating
 
