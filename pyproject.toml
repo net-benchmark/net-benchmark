@@ -22,7 +22,7 @@ keywords = [
     "dns-over-https", "dns-over-tls", "cli", "monitoring"
 ]
 dependencies = [
-    "httpx[http2]>=0.28.1,<0.29",
+    "httpx[http2]>=0.28.1,<0.30",
     "dnspython>=2.7,<3.0",       
     "pandas>=2.0,<4.0",       
     "click>=8.0,<9.0",           
